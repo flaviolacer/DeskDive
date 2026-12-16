@@ -35,6 +35,20 @@ pub async fn serve_stdio(control: ControlHandle) -> Result<(), McpError> {
     serve_rw(control, BufReader::new(io::stdin()), io::stdout()).await
 }
 
+#[cfg(target_os = "macos")]
+pub mod startup;
+
+async fn write_reply(
+    writer: &mut (impl AsyncWrite + Unpin),
+    response: Value,
+) -> Result<(), McpError> {
+    let mut encoded = serde_json::to_vec(&response)?;
+    encoded.push(b'\n');
+    writer.write_all(&encoded).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
 enum Packet {
     Request(Value),
     Response(Value),
@@ -69,7 +83,7 @@ pub async fn serve_rw(
         };
         // Keep ordinary requests and responses ordered. A stop must still reach
         // the owner while a slow action or capture is waiting on the same pipe.
-        let active = frame(&control, packet);
+        let active = frame(Some(&control), packet);
         tokio::pin!(active);
         let response = loop {
             tokio::select! {
@@ -81,7 +95,7 @@ pub async fn serve_rw(
                     if next.calls("session_stop")
                         && !matches!(control.status().await?.state, SessionState::Paused | SessionState::Terminated | SessionState::Editing)
                         && !queued.iter().any(|r| r.calls("session_resume")) {
-                        let Some(reply) = frame(&control, next).await else { continue; };
+                        let Some(reply) = frame(Some(&control), next).await else { continue; };
                         next = Packet::Response(reply);
                     }
                     queued.push_back(next);
@@ -89,10 +103,7 @@ pub async fn serve_rw(
             }
         };
         if let Some(response) = response {
-            let mut encoded = serde_json::to_vec(&response)?;
-            encoded.push(b'\n');
-            writer.write_all(&encoded).await?;
-            writer.flush().await?;
+            write_reply(&mut writer, response).await?;
         }
     }
     Ok(())
@@ -113,7 +124,7 @@ fn error(code: i32, message: impl Into<String>) -> Value {
     json!({"code": code, "message": message.into()})
 }
 
-async fn frame(control: &ControlHandle, packet: Packet) -> Option<Value> {
+async fn frame(control: Option<&ControlHandle>, packet: Packet) -> Option<Value> {
     let request = match packet {
         Packet::Request(request) => request,
         Packet::Response(response) => return Some(response),
@@ -136,7 +147,11 @@ async fn frame(control: &ControlHandle, packet: Packet) -> Option<Value> {
     Some(response)
 }
 
-async fn dispatch(control: &ControlHandle, method: &str, params: Value) -> Result<Value, Value> {
+async fn dispatch(
+    control: Option<&ControlHandle>,
+    method: &str,
+    params: Value,
+) -> Result<Value, Value> {
     if !params.is_object() {
         return Err(error(-32602, "Invalid params"));
     }
@@ -153,7 +168,13 @@ async fn dispatch(control: &ControlHandle, method: &str, params: Value) -> Resul
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/call" => call(control, params).await,
+        "tools/call" => {
+            call(
+                control.ok_or_else(|| error(-32603, "Desktop unavailable"))?,
+                params,
+            )
+            .await
+        }
         "tools/list" => Ok(json!({"tools":tools()})),
         _ => Err(error(-32601, "Method not found")),
     }

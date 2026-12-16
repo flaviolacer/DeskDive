@@ -348,6 +348,15 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         return doctor::run(cli.routes(), json).await;
     }
     let config = cli.routes()?;
+    #[cfg(target_os = "macos")]
+    let mcp_input = if matches!(cli.command, Command::Mcp { .. }) {
+        let Some(input) = mcp::startup::desktop_input().await? else {
+            return Ok(());
+        };
+        Some(input)
+    } else {
+        None
+    };
     let models = routing::build_models(&config)?;
     #[cfg(target_os = "macos")]
     if cli.config.is_none()
@@ -407,6 +416,14 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             let headless = !desktop.capabilities().capture;
             let control = session(desktop, models, headless, false).await?;
             tracing::info!("MCP ready on standard I/O");
+            #[cfg(target_os = "macos")]
+            let result = mcp::serve_rw(
+                control.clone(),
+                mcp_input.expect("MCP input"),
+                tokio::io::stdout(),
+            )
+            .await;
+            #[cfg(not(target_os = "macos"))]
             let result = mcp::serve_stdio(control.clone()).await;
             control.stop().await?;
             result?;
