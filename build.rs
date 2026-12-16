@@ -30,6 +30,7 @@ fn main() {
             .flag("-fblocks")
             .compile("deskdive_capture");
         println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-arg=-fapple-link-rtlib");
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
     }
 }
