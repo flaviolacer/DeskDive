@@ -27,7 +27,68 @@ pub(super) enum Review {
     Clarify,
 }
 
+// Map the visible part of a global window to the original frame before
+// downsampling. The captured display may have a negative desktop origin.
+fn crop_axis(origin: i32, span: u32, start: i32, len: u32, pixels: u32) -> Option<(u32, u32)> {
+    if span == 0 {
+        return None;
+    }
+    let a = i64::from(start) - i64::from(origin);
+    let scale =
+        |x: i64| (x.clamp(0, span.into()) as u64 * u64::from(pixels) / u64::from(span)) as u32;
+    let left = scale(a);
+    let right = scale(a + i64::from(len));
+    (left < right).then_some((left, right - left))
+}
+fn bounded_lines(raw: &str) -> Vec<String> {
+    let Ok(lines) = serde_json::from_str::<Vec<Line>>(raw) else {
+        return vec![];
+    };
+    let mut remaining = 4096;
+    let mut out = Vec::new();
+    for l in lines.into_iter().rev() {
+        if l.text.trim().is_empty()
+            || crate::settings::history::sensitive(&l.text)
+            || l.text.len() > 512
+        {
+            continue;
+        }
+        if l.text.len() > remaining || out.len() >= 48 {
+            break;
+        }
+        remaining -= l.text.len();
+        out.push(l.text);
+    }
+    out.reverse();
+    out
+}
+
 impl Evidence {
+    // Only the current MCP response receives these lines. Never append them
+    // to the task archive, receipts, diagnostic events or the settings UI.
+    pub(super) async fn read_window(
+        &self,
+        frame: std::sync::Arc<image::RgbaImage>,
+    ) -> Option<Vec<String>> {
+        let c = self.capture?;
+        let w = self.window?;
+        let (x, width) = crop_axis(c.x, c.width, w.x, w.width, frame.width())?;
+        let (y, height) = crop_axis(c.y, c.height, w.y, w.height, frame.height())?;
+        tokio::task::spawn_blocking(move || {
+            let crop = image::imageops::crop_imm(&*frame, x, y, width, height).to_image();
+            let mut bytes = Vec::new();
+            let rgb = image::DynamicImage::ImageRgba8(crop).into_rgb8();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95)
+                .encode_image(&rgb)
+                .ok()?;
+            let raw = ocr(&STANDARD.encode(bytes), false).ok()?;
+            Some(bounded_lines(&raw))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     fn visible_lines(&self, raw: &str) -> Vec<String> {
         let (Some(capture), Some(window)) = (self.capture, self.window) else {
             return vec![];
@@ -190,6 +251,21 @@ mod tests {
                 assert_eq!(proof.accepts(proposal, &decision, &[]), verdict == expected);
             }
         }
+    }
+
+    #[test]
+    fn window_text_is_scoped_and_bounded() {
+        assert_eq!(crop_axis(-800, 800, -900, 200, 1600), Some((0, 200)));
+        assert_eq!(crop_axis(-800, 800, 0, 200, 1600), None);
+        assert_eq!(crop_axis(100, 0, 100, 10, 100), None);
+        let data = (0..60)
+            .map(|i| json!({"text":format!("line {i}"),"x":0.5,"y":0.5}))
+            .chain([json!({"text":"API_KEY=hidden","x":0.0,"y":0.0})])
+            .collect::<Vec<_>>();
+        let lines = bounded_lines(&json!(data).to_string());
+        assert_eq!(lines.len(), 48);
+        assert_eq!(lines[0], "line 12");
+        assert_eq!(lines[47], "line 59");
     }
 
     #[test]

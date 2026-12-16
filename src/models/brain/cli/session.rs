@@ -1,6 +1,7 @@
 //! A task owns the planner and drops it on cancellation, error or completion.
 //! Backoff keeps this session alive and retries only an unfinished inference.
 use super::*;
+mod bridge;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -15,6 +16,7 @@ pub(super) struct Session {
     home: TempDir,
     id: Option<String>,
     turns: usize,
+    bridge: Option<bridge::Bridge>,
     model: Option<String>,
 }
 impl Planner {
@@ -40,8 +42,18 @@ impl Planner {
             home,
             id: None,
             turns: 0,
+            bridge: None,
             model: None,
         })))
+    }
+    pub(super) fn attach(&mut self, cli: &Cli, actions: &[Value]) -> Result<bool> {
+        if let Self::Live(s) = self
+            && cli.kind == Kind::Codex
+        {
+            s.bridge = Some(bridge::Bridge::new(s.home.path(), actions)?);
+            return Ok(true);
+        }
+        Ok(false)
     }
     pub(super) fn started(&self) -> bool {
         matches!(self,Self::Live(s) if s.turns>0)
@@ -127,7 +139,7 @@ impl Planner {
         s.turns += 1;
         if metrics() {
             eprintln!(
-                "dd-metric planner turn={} ms={}",
+                "dd-metric planner step={} ms={}",
                 s.turns,
                 start.elapsed().as_millis()
             );
@@ -135,7 +147,7 @@ impl Planner {
         Ok(decision)
     }
 }
-fn metrics() -> bool {
+pub(super) fn metrics() -> bool {
     env::var_os("DESKDIVE_CLI_METRICS").is_some()
 }
 
@@ -145,6 +157,7 @@ struct Stream {
     output: BufReader<ChildStdout>,
     stderr: tokio::task::JoinHandle<std::io::Result<Vec<u8>>>,
     seq: u64,
+    line: Vec<u8>,
 }
 impl Stream {
     fn spawn(mut cmd: Command) -> Result<Self> {
@@ -161,6 +174,7 @@ impl Stream {
             stderr: tokio::spawn(diagnostic_tail(child.stderr.take().ok_or_else(invalid)?)),
             _child: child,
             seq: 0,
+            line: Vec::new(),
         })
     }
     async fn write(&mut self, bytes: &[u8]) -> Result<()> {
@@ -176,12 +190,13 @@ impl Stream {
         self.write(&bytes).await
     }
     async fn next(&mut self) -> Result<Value> {
-        let mut line = Vec::new();
+        // A pending MCP call may win select! after a partial read.
         let n = (&mut self.output)
-            .take(MAX_BYTES + 1)
-            .read_until(b'\n', &mut line)
+            .take(MAX_BYTES + 1 - self.line.len() as u64)
+            .read_until(b'\n', &mut self.line)
             .await
             .map_err(|_| unavailable())?;
+        let line = std::mem::take(&mut self.line);
         if n == 0 {
             let tail = (&mut self.stderr)
                 .await
@@ -190,7 +205,7 @@ impl Stream {
                 .unwrap_or_default();
             return Err(cli_failure(&tail));
         }
-        if n as u64 > MAX_BYTES {
+        if line.len() as u64 > MAX_BYTES {
             return Err(invalid());
         }
         serde_json::from_slice(&line).map_err(|_| invalid())
@@ -274,19 +289,72 @@ impl Session {
         }
         let stream = self.stream.as_mut().ok_or_else(invalid)?;
         let thread = self.id.as_deref().ok_or_else(invalid)?;
-        let mut input = vec![json!({"type":"text","text":prompt,"text_elements":[]})];
-        if let Some(image) = screen {
-            input.push(json!({"type":"image","url":format!("data:image/jpeg;base64,{image}")}));
-        }
-        let mut params = json!({"threadId":thread,"input":input,"outputSchema":decision_schema()});
-        if !cli.effort.is_empty() {
-            params["effort"] = json!(cli.effort)
-        }
-        let started = stream.rpc("turn/start", params).await?;
-        let turn = started["turn"]["id"].as_str().ok_or_else(invalid)?;
         let mut answer = None;
+        let mut prompt = prompt.to_owned();
+        let mut screen = screen;
+        let mut resumed = None;
+        if let Some(b) = &mut self.bridge {
+            b.revision += 1;
+            prompt = format!("{}\nCurrent observation revision = {}", prompt, b.revision);
+            if let Some(reply) = b.pending.take() {
+                let mut content = vec![json!({"type":"text","text":prompt})];
+                if let Some(jpeg) = screen.take() {
+                    content.push(json!({"type":"image","mimeType":"image/jpeg","data":jpeg}));
+                }
+                reply
+                    .send(json!({"content":content,"isError":false}))
+                    .map_err(|_| invalid())?;
+                resumed = Some(b.turn.clone().ok_or_else(invalid)?);
+            }
+        }
+        let turn = if let Some(id) = resumed {
+            id
+        } else {
+            let mut input = vec![json!({"type":"text","text":prompt,"text_elements":[]})];
+            if let Some(image) = screen {
+                input.push(json!({"type":"image","url":format!("data:image/jpeg;base64,{image}")}));
+            }
+            let mut schema = decision_schema();
+            if self.bridge.is_some() {
+                schema["properties"]["tool"]["enum"] = json!(["completed", "failed", "done"]);
+                schema["properties"]["arguments"]["enum"] = json!(["{}"]);
+            }
+            let mut params = json!({"threadId":thread,"input":input,"outputSchema":schema});
+            if !cli.effort.is_empty() {
+                params["effort"] = json!(cli.effort)
+            }
+            let started = stream.rpc("turn/start", params).await?;
+            let id = started["turn"]["id"]
+                .as_str()
+                .ok_or_else(invalid)?
+                .to_owned();
+            if let Some(b) = &mut self.bridge {
+                b.turn = Some(id.clone());
+                if metrics() {
+                    eprintln!("dd-metric native turn started");
+                }
+            }
+            id
+        };
         loop {
-            let v = stream.next().await?;
+            let v = if let Some(b) = &mut self.bridge {
+                tokio::select! {
+                    event=stream.next()=>event?,
+                    call=b.calls.recv()=>{
+                        let call=call.ok_or_else(unavailable)?;
+                        if call.revision!=b.revision{
+                            let _=call.reply.send(json!({"isError":true,"content":[{"type":"text","text":"Stale revision. No action taken. Use only the last returned observation."}]}));
+                            continue;
+                        }
+                        b.pending=Some(call.reply);
+                        if metrics(){eprintln!("dd-metric mcp revision={} action={}",b.revision,call.decision.tool);}
+                        return Ok(call.decision);
+                    }
+                }
+            } else {
+                stream.next().await?
+            };
+
             if v.get("id").is_some() {
                 return Err(invalid());
             }
@@ -329,7 +397,13 @@ impl Session {
                             error["message"].as_str().unwrap_or_default(),
                         ));
                     }
-                    return parse(Kind::Codex, &answer.ok_or_else(invalid)?);
+                    let final_reply = parse(Kind::Codex, &answer.ok_or_else(invalid)?)?;
+                    if self.bridge.is_some()
+                        && !matches!(final_reply.tool.as_str(), "completed" | "done" | "failed")
+                    {
+                        return Err(invalid());
+                    }
+                    return Ok(final_reply);
                 }
                 _ => {}
             }
@@ -466,6 +540,7 @@ done"#,
             home: tempfile::tempdir().unwrap(),
             id: None,
             turns: 0,
+            bridge: None,
             model: None,
         }));
         for i in 3..=5 {

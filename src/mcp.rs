@@ -38,7 +38,7 @@ pub async fn serve_stdio(control: ControlHandle) -> Result<(), McpError> {
 #[cfg(target_os = "macos")]
 pub mod startup;
 
-async fn write_reply(
+pub(crate) async fn write_reply(
     writer: &mut (impl AsyncWrite + Unpin),
     response: Value,
 ) -> Result<(), McpError> {
@@ -147,7 +147,7 @@ async fn frame(control: Option<&ControlHandle>, packet: Packet) -> Option<Value>
     Some(response)
 }
 
-async fn dispatch(
+pub(crate) async fn dispatch(
     control: Option<&ControlHandle>,
     method: &str,
     params: Value,
