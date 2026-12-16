@@ -137,7 +137,13 @@ This is only a review. Put the verdict in tool, never the proposed action name.
 Allowed values of tool for this case: {choices:?}. If unsure output {{"tool":"reject","arguments":"{{}}","text":""}}."#,
             kind = proposal.tool
         );
-        let verdict = cli.infer(&prompt, image, Some(choices)).await?;
+        let verdict = diagnostics::trace(
+            cli,
+            "Reviewer",
+            Some(&proposal.tool),
+            cli.infer(&prompt, image, Some(choices)),
+        )
+        .await?;
         Ok(if self.accepts(&proposal.tool, &verdict, &lines) {
             Review::Accept
         } else if choices.contains(&verdict.tool.as_str())

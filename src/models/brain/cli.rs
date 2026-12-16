@@ -20,6 +20,7 @@ use tokio::{
     time::timeout,
 };
 
+mod diagnostics;
 mod evidence;
 mod session;
 use session::Planner;
@@ -119,6 +120,7 @@ fn cli_failure(tail: &[u8]) -> ModelError {
         .rev()
         .find(|line| !line.trim().is_empty())
         .unwrap_or_default();
+    diagnostics::error(detail);
     let has = |patterns: &[&str]| patterns.iter().any(|p| detail.contains(p));
     if has(&[
         "401 unauthorized",
@@ -129,12 +131,20 @@ fn cli_failure(tail: &[u8]) -> ModelError {
         return ModelError::Unavailable("CLI login required".into());
     }
     let reason = if has(&[
-        "429 too many requests",
-        "rate limit exceeded",
-        "usage limit",
+        "insufficient_quota",
         "quota exceeded",
+        "usage limit",
+        "usage_limit_reached",
     ]) {
         "CLI usage limit"
+    } else if has(&["429 too many requests", "http 429", "status 429"]) {
+        "CLI HTTP 429"
+    } else if has(&[
+        "rate limit exceeded",
+        "rate_limit_exceeded",
+        "rate_limit_error",
+    ]) {
+        "CLI rate limit"
     } else if has(&[
         "connection refused",
         "connection reset",
@@ -190,6 +200,11 @@ async fn run(mut cmd: Command, stdin: Vec<u8>) -> Result<String> {
         {
             eprintln!("dd-metric single tokens={tokens}");
         }
+    }
+    if diagnostics::codex_call()
+        && let Some(result) = diagnostics::exec_result(&bytes, status.success())
+    {
+        return result;
     }
     if !status.success() {
         return Err(cli_failure(&tail));
@@ -408,6 +423,9 @@ impl Cli {
                     "--output-schema",
                     "reply.json",
                 ]);
+                if diagnostics::active() {
+                    cmd.arg("--json");
+                }
                 for flag in [
                     "apps",
                     "plugins",
@@ -446,6 +464,13 @@ impl Cli {
             }
         }
         let raw = run(cmd, input).await?;
+        if self.kind == Kind::Claude && diagnostics::active() {
+            for line in raw.lines() {
+                if let Ok(event) = serde_json::from_str::<Value>(line) {
+                    diagnostics::claude(&event);
+                }
+            }
+        }
         parse(self.kind, &raw)
     }
 }
@@ -871,7 +896,12 @@ Task and previous steps: {}"#,
                 delivered = history.len();
                 let proposal = timeout(
                     Duration::from_secs(60),
-                    planner.decide(self, &prompt, image.clone()),
+                    diagnostics::trace(
+                        self,
+                        "Planner",
+                        None,
+                        planner.decide(self, &prompt, image.clone()),
+                    ),
                 )
                 .await
                 .map_err(|_| ModelError::DeadlineExceeded)??;
@@ -1191,7 +1221,12 @@ mod tests {
     fn cli_errors_only_show_known_hints() {
         for (line, hint) in [
             ("401 Unauthorized", "CLI login required"),
-            ("429 Too Many Requests", "CLI usage limit reached"),
+            ("429 Too Many Requests", "CLI HTTP 429 · Too many requests"),
+            ("rate limit exceeded", "CLI rate limit reached"),
+            (
+                "429 Too Many Requests: insufficient_quota",
+                "CLI usage limit reached",
+            ),
             ("Connection reset", "CLI connection failed"),
             ("model_not_found", "Check the selected CLI model"),
             ("private diagnostic", "CLI exited with an error"),
@@ -1213,7 +1248,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap_err();
-        assert_eq!(crate::settings::error_hint(&err), "CLI usage limit reached");
+        assert_eq!(
+            crate::settings::error_hint(&err),
+            "CLI HTTP 429 · Too many requests"
+        );
     }
 
     #[test]

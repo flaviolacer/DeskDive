@@ -106,6 +106,93 @@ static NSArray *providers(void) {
 }
 @end
 
+extern char *dd_diagnostics(int);
+extern void dd_history_free(char *);
+@interface DDDiagnostics : NSObject
+@property(strong) NSPanel *panel;
+@property(strong) NSButton *toggle, *reportCopy, *clearButton;
+@property(strong) NSTextView *report;
+@end
+@implementation DDDiagnostics
+- (void)show:(NSPanel *)parent {
+    self.panel = [[DDSettingsPanel alloc] initWithContentRect:NSMakeRect(0,0,718,476)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    self.panel.title = @"CLI Diagnostics";
+    self.panel.releasedWhenClosed = NO;
+    NSView *root = self.panel.contentView;
+    self.toggle = [NSButton checkboxWithTitle:@"Record CLI diagnostics for this session" target:self action:@selector(toggleRecording:)];
+    self.toggle.frame = NSMakeRect(21,432,680,26);
+    [root addSubview:self.toggle];
+    NSTextField *hint = [NSTextField wrappingLabelWithString:@"The last 100 calls stay in memory. Turning this off clears them. Prompts, screenshots and typed text are excluded. Token counts depend on the CLI."];
+    hint.font = [NSFont systemFontOfSize:12];
+    hint.textColor = NSColor.secondaryLabelColor;
+    hint.frame = NSMakeRect(24,387,672,40);
+    [root addSubview:hint];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(22,68,674,312)];
+    scroll.hasVerticalScroller = YES;
+    scroll.borderType = NSBezelBorder;
+    self.report = [[NSTextView alloc] initWithFrame:NSMakeRect(0,0,scroll.contentSize.width,scroll.contentSize.height)];
+    self.report.editable = NO;
+    self.report.selectable = YES;
+    self.report.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+    self.report.textContainerInset = NSMakeSize(8,10);
+    self.report.autoresizingMask = NSViewWidthSizable;
+    scroll.documentView = self.report;
+    [root addSubview:scroll];
+    self.clearButton = [NSButton buttonWithTitle:@"Clear" target:self action:@selector(clearLog:)];
+    self.clearButton.frame = NSMakeRect(16,17,98,34);
+    [root addSubview:self.clearButton];
+    self.reportCopy = [NSButton buttonWithTitle:@"Copy Report" target:self action:@selector(copyLog:)];
+    self.reportCopy.frame = NSMakeRect(437,17,144,34);
+    [root addSubview:self.reportCopy];
+    NSButton *done = [NSButton buttonWithTitle:@"Done" target:self action:@selector(done:)];
+    done.frame = NSMakeRect(583,17,118,34);
+    done.keyEquivalent = @"\e";
+    [root addSubview:done];
+    [self reload:-1];
+    [parent beginSheet:self.panel completionHandler:nil];
+}
+- (void)reload:(int)mode {
+    char *raw = dd_diagnostics(mode);
+    if (!raw) { self.report.string = @"Diagnostics unavailable."; return; }
+    NSData *bytes = [NSData dataWithBytes:raw length:strlen(raw)];
+    dd_history_free(raw);
+    NSDictionary *log = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+    BOOL active = [log[@"enabled"] boolValue];
+    self.toggle.state = active ? NSControlStateValueOn : NSControlStateValueOff;
+    NSMutableString *text = [NSMutableString string];
+    NSDateFormatter *time = [NSDateFormatter new];
+    time.dateFormat = @"HH:mm:ss";
+    for (NSDictionary *row in log[@"rows"]) {
+        NSString *stamp = [time stringFromDate:[NSDate dateWithTimeIntervalSince1970:[row[@"at"] doubleValue]]];
+        [text appendFormat:@"#%@  %@   %@   %@ / %@   %@ ms\n", row[@"id"], stamp, row[@"stage"], row[@"cli"], row[@"model"], row[@"ms"] ?: @"…"];
+        if (row[@"proposal"]) [text appendFormat:@"Review of %@   ", row[@"proposal"]];
+        [text appendFormat:@"%@   %@\n", row[@"action"] ?: @"No action", row[@"status"]];
+        if (row[@"tokens"]) {
+            [text appendFormat:@"Tokens %@   Cached %@   Output %@\n",row[@"tokens"],row[@"cached"],row[@"output"]];
+        }
+        for (NSString *key in @[@"code",@"http",@"rpc",@"detail",@"extra",@"limitType",@"spendControlReached"]) {
+            if (row[key]) [text appendFormat:@"%@  %@\n",key,row[key]];
+        }
+        for (NSString *key in @[@"primary",@"secondary"]) {
+            NSDictionary *window = row[key];
+            if (window) [text appendFormat:@"%@  %@%% used in %@ min\n",key,window[@"percent"],window[@"minutes"]];
+        }
+        [text appendString:@"\n"];
+    }
+    self.reportCopy.enabled = self.clearButton.enabled = text.length > 0;
+    self.report.string = text.length ? text : (active ? @"Run a command in the bar, then return here to view the report." : @"Recording is off.");
+    [self.report scrollRangeToVisible:NSMakeRange(0,0)];
+}
+- (void)toggleRecording:(NSButton *)sender { [self reload:sender.state == NSControlStateValueOn ? 1 : 0]; }
+- (void)clearLog:(id)sender { [self reload:2]; }
+- (void)copyLog:(id)sender {
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:self.report.string forType:NSPasteboardTypeString];
+}
+- (void)done:(id)sender { [self.panel.sheetParent endSheet:self.panel]; }
+@end
+
 static void showHistory(NSPanel *parent);
 @interface DDSettings : NSObject <NSWindowDelegate, NSURLSessionTaskDelegate, NSComboBoxDelegate>
 @property(strong) NSPanel *panel;
@@ -200,7 +287,8 @@ static DDSettings *controller;
         NSWindowCollectionBehaviorFullScreenAuxiliary;
     NSTextField *title = [self label:@"Command bar" y:476];
     title.font = [NSFont systemFontOfSize:19 weight:NSFontWeightSemibold];
-    title.frame = NSMakeRect(26,471,285,30);
+    title.frame = NSMakeRect(26,471,166,30);
+    [self add:[NSButton buttonWithTitle:@"Diagnostics…" target:self action:@selector(diagnostics:)] x:193 y:472 w:137 h:30];
     [self add:[NSButton buttonWithTitle:@"History & Memory…" target:self action:@selector(history:)] x:332 y:472 w:184 h:30];
     [self label:@"Choose which model handles requests typed into DeskDive." y:440].textColor = NSColor.secondaryLabelColor;
     self.provider = [NSPopUpButton new];
@@ -305,6 +393,11 @@ static DDSettings *controller;
     [NSApp activateIgnoringOtherApps:YES];
     [self.panel makeKeyAndOrderFront:nil];
 }
+- (void)diagnostics:(id)sender {
+    static DDDiagnostics *sheet;
+    sheet = [DDDiagnostics new];
+    [sheet show:self.panel];
+}
 - (void)history:(id)sender { showHistory(self.panel); }
 - (void)cancel:(id)sender { [self.panel close]; }
 - (void)windowWillClose:(NSNotification *)notification {
@@ -312,6 +405,7 @@ static DDSettings *controller;
     [self.task cancel];
     self.task = nil;
     self.key.stringValue = @"";
+    [NSApp deactivate];
     dd_settings_closed();
 }
 - (void)message:(NSString *)message error:(BOOL)error {
@@ -540,7 +634,7 @@ void dd_settings_show(void) {
 }
 
 extern char *dd_history_json(void);
-extern void dd_history_free(char *);
+
 extern void dd_history_config(size_t, bool, bool, bool, bool);
 extern void dd_history_reuse(const char *);
 

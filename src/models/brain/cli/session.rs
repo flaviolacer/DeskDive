@@ -15,6 +15,7 @@ pub(super) struct Session {
     home: TempDir,
     id: Option<String>,
     turns: usize,
+    model: Option<String>,
 }
 impl Planner {
     pub(super) fn new(cli: &Cli) -> Result<Self> {
@@ -39,6 +40,7 @@ impl Planner {
             home,
             id: None,
             turns: 0,
+            model: None,
         })))
     }
     pub(super) fn started(&self) -> bool {
@@ -77,6 +79,7 @@ impl Planner {
                         .ok_or_else(invalid)?,
                 )
                 .map_err(|_| invalid())?;
+                diagnostics::provider_error(&event["reason"]["error"]);
                 let id = event["sessionId"].as_str().ok_or_else(invalid)?;
                 if event["type"] != "final"
                     || id.is_empty()
@@ -106,6 +109,9 @@ impl Planner {
                 stream.write(&Cli::claude_input(prompt, screen)).await?;
                 loop {
                     let v = stream.next().await?;
+                    if diagnostics::active() {
+                        diagnostics::claude(&v);
+                    }
                     if v["type"] == "result" {
                         if v["is_error"] == true {
                             return Err(cli_failure(
@@ -205,6 +211,7 @@ impl Stream {
                 return Err(invalid());
             }
             if let Some(err) = v.get("error") {
+                diagnostics::provider_error(err);
                 return Err(cli_failure(
                     err["message"].as_str().unwrap_or_default().as_bytes(),
                 ));
@@ -253,6 +260,7 @@ impl Session {
                 params["model"] = json!(cli.model)
             }
             let result = stream.rpc("thread/start", params).await?;
+            self.model = result["model"].as_str().map(str::to_owned);
             self.id = Some(
                 result["thread"]["id"]
                     .as_str()
@@ -260,6 +268,9 @@ impl Session {
                     .to_owned(),
             );
             self.stream = Some(stream);
+        }
+        if let Some(model) = &self.model {
+            diagnostics::model(model)
         }
         let stream = self.stream.as_mut().ok_or_else(invalid)?;
         let thread = self.id.as_deref().ok_or_else(invalid)?;
@@ -280,12 +291,24 @@ impl Session {
                 return Err(invalid());
             }
             let p = &v["params"];
+            if v["method"] == "account/rateLimits/updated" {
+                diagnostics::limits(&p["rateLimits"]);
+            }
             if p["threadId"] != thread {
                 continue;
             }
             match v["method"].as_str() {
-                Some("thread/tokenUsage/updated") if metrics() && p["turnId"] == turn => {
+                Some("error") if p["turnId"] == turn => diagnostics::provider_error(&p["error"]),
+                Some("thread/tokenUsage/updated") if p["turnId"] == turn => {
                     let u = &p["tokenUsage"]["last"];
+                    diagnostics::usage(
+                        u["totalTokens"].as_u64(),
+                        u["cachedInputTokens"].as_u64(),
+                        u["outputTokens"].as_u64(),
+                    );
+                    if !metrics() {
+                        continue;
+                    }
                     eprintln!(
                         "dd-metric usage total={} cached={} output={}",
                         u["totalTokens"].as_u64().unwrap_or_default(),
@@ -301,8 +324,15 @@ impl Session {
                 Some("turn/completed") if p["turn"]["id"] == turn => {
                     if p["turn"]["status"] != "completed" {
                         let error = &p["turn"]["error"];
+                        diagnostics::provider_error(error);
                         if error["codexErrorInfo"] == "usageLimitExceeded" {
                             return Err(ModelError::Transport("CLI usage limit".into()));
+                        }
+                        if error["codexErrorInfo"]
+                            .as_object()
+                            .is_some_and(|info| info.values().any(|v| v["httpStatusCode"] == 429))
+                        {
+                            return Err(ModelError::Transport("CLI HTTP 429".into()));
                         }
                         return Err(cli_failure(
                             error["message"].as_str().unwrap_or_default().as_bytes(),
@@ -432,6 +462,7 @@ done"#,
             home: tempfile::tempdir().unwrap(),
             id: None,
             turns: 0,
+            model: None,
         }));
         for i in 3..=4 {
             let result = timeout(Duration::from_secs(3), planner.decide(&cli, "test", None))

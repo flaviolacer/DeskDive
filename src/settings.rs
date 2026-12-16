@@ -197,6 +197,8 @@ pub(crate) fn error_hint(error: &crate::models::ModelError) -> &'static str {
         DeadlineExceeded => "Model timed out",
         Cancelled => "Request cancelled",
         Transport(reason) if reason == "CLI process failed" => "CLI exited with an error",
+        Transport(reason) if reason == "CLI HTTP 429" => "CLI HTTP 429 · Too many requests",
+        Transport(reason) if reason == "CLI rate limit" => "CLI rate limit reached",
         Transport(reason) if reason == "CLI usage limit" => "CLI usage limit reached",
         Transport(reason) if reason == "CLI connection failed" => "CLI connection failed",
         Transport(reason) if reason == "CLI model unavailable" => "Check the selected CLI model",
