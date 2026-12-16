@@ -44,6 +44,8 @@ impl Owner {
         if self.status.review_id != Some(id) {
             return Err(ControlError::InvalidRequest("No matching review".into()));
         }
+        #[cfg(target_os = "macos")]
+        self.pause_bar("Confirmation cancelled or expired.");
         self.interrupt(Paused).await
     }
 
@@ -94,6 +96,8 @@ impl Owner {
             Ok(_) => Ok(ResultMsg::Failed("Review expired".into())),
             Err(err) => Err(err),
         };
+        #[cfg(target_os = "macos")]
+        self.pause_bar("Could not confirm the action. Check the screen and try again.");
         let _ = self.interrupt(Paused).await;
         self.respond(reply, result);
     }

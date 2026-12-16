@@ -135,6 +135,8 @@ pub enum OverlayEvent {
     SettingsClicked,
     #[cfg(target_os = "macos")]
     HistoryClicked,
+    #[cfg(target_os = "macos")]
+    PauseClicked,
     StopClicked,
     ConfirmClicked(u64),
     CancelClicked(u64),

@@ -69,17 +69,36 @@ impl Owner {
             if self.bar_turn
                 && let BrainInput::Text(ref mut text) = input
             {
+                crate::settings::feedback::working("Capturing the current screen…");
                 crate::settings::begin(&self.status.session_id, self.status.generation_id, text);
                 crate::settings::prepare(text, &mut request);
             }
             (input, request)
         };
+        #[cfg(target_os = "macos")]
+        let bar = self.bar_turn;
         let scene = self.scene();
         self.job = Some(Box::pin(async move {
             let result = async {
                 work.wait(work.overlay.present(scene)).await?;
                 if work.desktop.capabilities().capture {
-                    work.capture(request).await?;
+                    let capture = work.capture(request.clone()).await;
+                    // Retry only the initial ScreenCaptureKit observation.
+                    // Never replay an action or bypass window exclusion.
+                    #[cfg(target_os = "macos")]
+                    let capture = match capture {
+                        Err(ControlError::Desktop(DesktopError::Backend(message)))
+                            if bar && message.starts_with("ScreenCaptureKit display ") =>
+                        {
+                            crate::settings::feedback::working(
+                                "Screen capture failed. Trying once more…",
+                            );
+                            tokio::time::sleep(Duration::from_millis(160)).await;
+                            work.capture(request).await
+                        }
+                        result => result,
+                    };
+                    capture?;
                 }
                 Ok(input)
             }
@@ -104,6 +123,10 @@ impl Owner {
         #[cfg(target_os = "macos")]
         let selected = self.bar_turn.then(crate::settings::brain).flatten();
         #[cfg(target_os = "macos")]
+        if self.bar_turn {
+            crate::settings::feedback::waiting();
+        }
+        #[cfg(target_os = "macos")]
         let brain = selected.as_ref().unwrap_or(brain);
         let events = brain.open(ctx, stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed());
         self.dialogue = Some(Dialogue {
@@ -125,6 +148,12 @@ impl Owner {
                 Ok(msg) => msg.clone(),
                 Err(error) => ResultMsg::Failed(error.to_string()),
             };
+            #[cfg(target_os = "macos")]
+            if self.bar_turn && self.pending.is_none() {
+                crate::settings::feedback::working(
+                    "Checking the action result and the updated screen…",
+                );
+            }
             let _ = brain
                 .input
                 .try_send(BrainInput::ToolResult { command_id, result });
@@ -163,7 +192,16 @@ impl Owner {
             Some(Ok(BrainEvent::Finished)) | None => {
                 #[cfg(target_os = "macos")]
                 if self.bar_turn {
-                    crate::settings::history::finish("Answered");
+                    use crate::settings::feedback::{self, Stage};
+                    self.bar_turn = false;
+                    if feedback::current()
+                        .is_some_and(|f| f.stage == Stage::Reply && !f.text.trim().is_empty())
+                    {
+                        crate::settings::history::finish("Answered");
+                    } else {
+                        crate::settings::history::finish("No reply");
+                        crate::settings::notice("The model finished without a text reply.");
+                    }
                 }
                 self.retire_generation();
                 self.status.state = Ready;
@@ -173,14 +211,14 @@ impl Owner {
             Some(Err(error)) => {
                 #[cfg(target_os = "macos")]
                 if self.bar_turn {
-                    let reason = crate::settings::error_hint(&error);
-                    crate::settings::history::finish(reason);
-                    crate::settings::notice(reason);
+                    self.fail_bar(crate::settings::error_hint(&error));
                 }
                 let _ = self.events.send(SessionEvent::Error(error.to_string()));
                 let _ = self.interrupt(Paused).await;
             }
             Some(Ok(BrainEvent::Interrupted)) => {
+                #[cfg(target_os = "macos")]
+                self.pause_bar("The model interrupted the request.");
                 let _ = self.interrupt(Paused).await;
             }
             Some(Ok(BrainEvent::TextDelta(text))) => {

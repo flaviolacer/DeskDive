@@ -35,6 +35,10 @@ pub struct PillLayout {
     pub settings: Option<Rect>,
     #[cfg(target_os = "macos")]
     pub history: Option<Rect>,
+    #[cfg(target_os = "macos")]
+    pub(super) feedback: Option<crate::settings::feedback::Feedback>,
+    #[cfg(target_os = "macos")]
+    pub pause: Option<Rect>,
     pub stop: Option<Rect>,
     pub resume: Option<Rect>,
     pub confirm: Option<Rect>,
@@ -48,7 +52,29 @@ impl PillLayout {
         let enabled = crate::settings::enabled();
         #[cfg(not(target_os = "macos"))]
         let enabled = false;
-        Self::with_settings(scene, workspace, enabled)
+        let layout = Self::with_settings(scene, workspace, enabled);
+        #[cfg(target_os = "macos")]
+        if enabled
+            && matches!(
+                scene.pill,
+                PillState::Running | PillState::Paused | PillState::Ready | PillState::Listening
+            )
+            && let Some(info) = crate::settings::feedback::current()
+        {
+            return layout.with_feedback(info);
+        }
+        layout
+    }
+
+    #[cfg(target_os = "macos")]
+    fn with_feedback(mut self, info: crate::settings::feedback::Feedback) -> Self {
+        self.bounds.height += if info.stage == crate::settings::feedback::Stage::Reply {
+            46
+        } else {
+            30
+        };
+        self.feedback = Some(info);
+        self
     }
 
     fn with_settings(scene: &Scene, workspace: Rect, enabled: bool) -> Self {
@@ -58,7 +84,7 @@ impl PillLayout {
         let gear = enabled && !review && !stopped && workspace.width >= 350;
         let width = (match &scene.pill {
             PillState::Reviewing(_) => 656,
-            PillState::Paused => 672,
+            PillState::Paused if !enabled => 672,
             PillState::Terminated => 148,
             _ => 512,
         } + if gear { 88 } else { 0 })
@@ -100,14 +126,18 @@ impl PillLayout {
             edge -= 8;
             rect
         };
-        let stop = (!stopped).then(|| control(76));
-        let cancel = review.then(|| control(74));
-        let confirm = review.then(|| control(88));
-        let resume = paused.then(|| control(84));
         #[cfg(target_os = "macos")]
         let settings = gear.then(|| control(36));
         #[cfg(target_os = "macos")]
         let history = gear.then(|| control(36));
+        let pausable = enabled && matches!(scene.pill, PillState::Running | PillState::Listening);
+        let stop = (!stopped && !pausable && !(cfg!(target_os = "macos") && paused))
+            .then(|| control(if cfg!(target_os = "macos") { 36 } else { 76 }));
+        #[cfg(target_os = "macos")]
+        let pause = pausable.then(|| control(36));
+        let cancel = review.then(|| control(74));
+        let confirm = review.then(|| control(88));
+        let resume = paused.then(|| control(if cfg!(target_os = "macos") { 36 } else { 84 }));
         let orb = Rect {
             x: 8,
             y: if stacked {
@@ -161,7 +191,11 @@ impl PillLayout {
             settings,
             #[cfg(target_os = "macos")]
             history,
+            #[cfg(target_os = "macos")]
+            feedback: None,
             editor,
+            #[cfg(target_os = "macos")]
+            pause,
             stop,
             resume,
             confirm,
@@ -182,6 +216,10 @@ impl PillLayout {
             return None;
         }
         let hit = |r: Option<Rect>| r.is_some_and(|rect| rect.contains(x, y));
+        #[cfg(target_os = "macos")]
+        if hit(self.pause) {
+            return Some(PauseClicked);
+        }
         if hit(self.stop) {
             return Some(StopClicked);
         }
@@ -245,11 +283,21 @@ mod settings_tests {
                 let layout = layout(state.clone(), width);
                 let gear = layout.settings.unwrap();
                 let editor = layout.editor.unwrap();
-                assert!(editor.width > 0 && editor.x + editor.width as i32 <= gear.x);
+                let controls = [layout.stop, layout.pause, layout.resume];
+                assert_eq!(controls.iter().flatten().count(), 1);
+                let button = controls.into_iter().flatten().next().unwrap();
+                assert_eq!(button.width, 36);
+                assert_eq!(editor.x + editor.width as i32 + 8, button.x);
+                assert_eq!(button.x + 44, layout.history.unwrap().x);
+                assert_eq!(layout.history.unwrap().x + 44, gear.x);
                 for (r, event) in [
                     (layout.history.unwrap(), OverlayEvent::HistoryClicked),
                     (gear, OverlayEvent::SettingsClicked),
-                    (layout.stop.unwrap(), OverlayEvent::StopClicked),
+                    match state {
+                        PillState::Running => (layout.pause.unwrap(), OverlayEvent::PauseClicked),
+                        PillState::Paused => (layout.resume.unwrap(), OverlayEvent::ResumeClicked),
+                        _ => (layout.stop.unwrap(), OverlayEvent::StopClicked),
+                    },
                 ] {
                     assert_eq!(
                         layout.hit_test(&state, r.x + 18, r.y + 18, Instant::now()),
@@ -265,6 +313,31 @@ mod settings_tests {
             }
         }
     }
+    #[test]
+    fn feedback_adds_space_below_the_existing_controls() {
+        use crate::settings::feedback::{Feedback, Stage};
+        for state in [PillState::Running, PillState::Ready, PillState::Paused] {
+            let base = layout(state.clone(), 1920);
+            for stage in [Stage::Working, Stage::Reply, Stage::Error, Stage::Paused] {
+                let info = Feedback {
+                    stage,
+                    text: "Test".into(),
+                    since: std::time::Instant::now(),
+                };
+                let expanded = base.clone().with_feedback(info);
+                assert_eq!(expanded.editor, base.editor);
+                assert_eq!(expanded.stop, base.stop);
+                assert_eq!(expanded.resume, base.resume);
+                assert_eq!(expanded.pause, base.pause);
+                assert!(expanded.bounds.height > base.bounds.height);
+                assert_eq!(
+                    expanded.hit_test(&state, 55, base.bounds.height as i32 + 4, Instant::now()),
+                    None
+                );
+            }
+        }
+    }
+
     #[test]
     fn gear_is_absent_during_confirmation_and_after_stop() {
         let review = layout(

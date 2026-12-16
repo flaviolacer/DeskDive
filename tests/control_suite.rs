@@ -337,6 +337,25 @@ async fn double_escape_ignores_synthetic_keys_and_escapes_outside_the_window() {
     until_state(&control, SessionState::Terminated).await;
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn pause_cancels_the_command_and_play_never_replays_it() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    io.hud.push(OverlayEvent::BeginEdit);
+    until_state(&control, SessionState::Editing).await;
+    io.hud.push(OverlayEvent::SubmitCommand("test".into()));
+    until_inputs(&io, 2).await;
+    let ctx = io.brains.lock().unwrap()[0].0.clone();
+    io.hud.push(OverlayEvent::PauseClicked);
+    until_state(&control, SessionState::Paused).await;
+    assert!(ctx.cancellation_token.is_cancelled());
+    io.hud.push(OverlayEvent::ResumeClicked);
+    until_state(&control, SessionState::Ready).await;
+    assert_eq!(io.brains.lock().unwrap().len(), 1);
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn cancelling_pill_edit_pauses_and_discards_late_submission() {
     let io = Arc::new(Harness::default());

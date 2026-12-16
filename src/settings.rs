@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+pub(crate) mod feedback;
 pub(crate) mod history;
 struct Selection {
     cli: Option<String>,
@@ -21,7 +22,7 @@ struct Selection {
     language: String,
 }
 static ACTIVE: Mutex<Option<Selection>> = Mutex::new(None);
-static NOTICE: Mutex<String> = Mutex::new(String::new());
+
 static OPEN: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static DEFAULT: AtomicBool = AtomicBool::new(false);
@@ -167,10 +168,6 @@ pub(crate) fn hint() -> Option<String> {
     if !enabled() {
         return None;
     }
-    let message = NOTICE.lock().unwrap().clone();
-    if !message.is_empty() {
-        return Some(message);
-    }
     if let Some(s) = ACTIVE.lock().unwrap().as_ref() {
         return Some(format!("Ask {}…", s.model));
     }
@@ -206,14 +203,12 @@ pub(crate) fn error_hint(error: &crate::models::ModelError) -> &'static str {
 }
 
 pub(crate) fn notice(s: &str) {
-    *NOTICE.lock().unwrap() = s.to_owned();
+    feedback::show(feedback::Stage::Error, s);
 }
 pub(crate) fn answer(delta: &str) {
-    let mut line = NOTICE.lock().unwrap();
-    if line.len() < 300 {
-        line.extend(delta.chars().filter(|c| !c.is_control()).take(140));
-    }
+    feedback::answer(delta);
 }
+
 pub(crate) fn brain() -> Option<Arc<dyn Brain>> {
     ACTIVE.lock().unwrap().as_ref().map(|s| s.brain.clone())
 }

@@ -107,6 +107,7 @@ impl Application {
             }
             if let Some(w) = windows {
                 if w.visible && w.editing && !msg!(w.pill.0, c"isKeyWindow", bool) {
+                    w.submit_key = None;
                     w.editing = false;
                     w.events.push(UiInput::FocusLost);
                 }
@@ -268,6 +269,7 @@ pub(super) struct Windows {
     pill: Panel,
     bounds: CGRect,
     drag: Option<Drag>,
+    submit_key: Option<u16>,
     visible: bool,
     pub(super) excluded: bool,
     editing: bool,
@@ -281,6 +283,7 @@ impl Windows {
             pill: Panel::new(false)?,
             bounds: CGRect::default(),
             drag: None,
+            submit_key: None,
             visible: false,
             excluded: capture_capabilities().1,
             editing: false,
@@ -396,6 +399,7 @@ impl Windows {
                 }
             }
         }
+        self.submit_key = None;
         self.editing = editing;
         Ok(())
     }
@@ -450,6 +454,13 @@ impl Windows {
                         (self.bounds.size.height - drag.offset.y).floor() as i32,
                     )
                 }
+                // Wait for the matching release before starting a generation.
+                // Quartz can deliver the physical key-down to the takeover
+                // monitor after AppKit has already handled that same press.
+                11 if self.editing && self.submit_key == Some(msg!(event, c"keyCode", u16)) => {
+                    self.submit_key = None;
+                    UiInput::Enter
+                }
                 10 if self.editing => {
                     let key = msg!(event, c"keyCode", u16);
                     let flags = msg!(event, c"modifierFlags", usize);
@@ -488,7 +499,12 @@ impl Windows {
                         KeyCode::DOWN_ARROW => UiInput::Recall(false),
                         KeyCode::DELETE => UiInput::Backspace,
                         KeyCode::ESCAPE => UiInput::Escape,
-                        KeyCode::RETURN | KeyCode::ANSI_KEYPAD_ENTER => UiInput::Enter,
+                        KeyCode::RETURN | KeyCode::ANSI_KEYPAD_ENTER => {
+                            if !msg!(event, c"isARepeat", bool) {
+                                self.submit_key = Some(key);
+                            }
+                            return true;
+                        }
                         _ => {
                             let chars = msg!(event, c"characters", Id);
                             let text = msg!(chars, c"UTF8String", *const c_char);

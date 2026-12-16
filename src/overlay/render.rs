@@ -22,6 +22,12 @@ pub struct RenderedScene {
     pub layout: PillLayout,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum TextMode {
+    Label,
+    Editing,
+    Reply,
+}
 pub(super) struct Renderer {
     fonts: FontSystem,
     cache: SwashCache,
@@ -134,20 +140,25 @@ impl Renderer {
         text: &str,
         color: Color,
         style: (f32, Weight, Align),
-        editing: bool,
+        mode: TextMode,
     ) -> i32 {
         if b.width == 0 || b.height == 0 || text.is_empty() {
             return 0;
         }
         let (size, weight, align) = style;
-        let mut buffer = Buffer::new_empty(Metrics::new(size, b.height as f32));
+        let reply = mode == TextMode::Reply;
+        let mut buffer = Buffer::new_empty(Metrics::new(
+            size,
+            if reply { 18. } else { b.height as f32 },
+        ));
+        let editing = mode == TextMode::Editing;
         let scrolling = cfg!(target_os = "macos") && editing;
         buffer.set_size(
             (!scrolling).then_some(b.width as f32),
             Some(b.height as f32),
         );
-        buffer.set_wrap(Wrap::None);
-        let limit = EllipsizeHeightLimit::Lines(1);
+        buffer.set_wrap(if reply { Wrap::WordOrGlyph } else { Wrap::None });
+        let limit = EllipsizeHeightLimit::Lines(if reply { 2 } else { 1 });
         if !scrolling {
             buffer.set_ellipsize(if editing {
                 Ellipsize::Start(limit)
@@ -288,7 +299,7 @@ impl Renderer {
                             text,
                             INK,
                             (14.0, Weight::SEMIBOLD, Align::Center),
-                            false,
+                            TextMode::Label,
                         );
                     }
                     continue;
@@ -357,7 +368,7 @@ impl Renderer {
                 state.status(),
                 INK,
                 (14.0, Weight::BOLD, Align::Left),
-                false,
+                TextMode::Label,
             );
             self.text(
                 &mut p,
@@ -369,7 +380,7 @@ impl Renderer {
                 &timer,
                 orb,
                 (13.0, Weight::MEDIUM, Align::Left),
-                false,
+                TextMode::Label,
             );
             self.text(
                 &mut p,
@@ -377,7 +388,7 @@ impl Renderer {
                 &prompt.summary,
                 MUTED,
                 (14.0, Weight::NORMAL, Align::Left),
-                false,
+                TextMode::Label,
             );
         } else {
             self.text(
@@ -386,7 +397,7 @@ impl Renderer {
                 state.status(),
                 INK,
                 (14.0, Weight::SEMIBOLD, Align::Left),
-                false,
+                TextMode::Label,
             );
         }
         if let Some(input) = layout.editor
@@ -420,7 +431,11 @@ impl Renderer {
                 text,
                 color,
                 (13.0, Weight::NORMAL, Align::Left),
-                editing,
+                if editing {
+                    TextMode::Editing
+                } else {
+                    TextMode::Label
+                },
             );
             if editing && area.width > 0 {
                 let x = area.x + width.min(area.width as i32);
@@ -479,8 +494,106 @@ impl Renderer {
                 1.6,
             );
         }
+        #[cfg(target_os = "macos")]
+        if let Some(info) = &layout.feedback {
+            use crate::settings::feedback::Stage;
+            let (label, color) = match info.stage {
+                Stage::Working => ("Working", Color::rgb(110, 208, 245)),
+                Stage::Reply => ("Reply", Color::rgb(122, 218, 164)),
+                Stage::Error => ("Error", Color::rgb(255, 127, 112)),
+                Stage::Paused => ("Paused", Color::rgb(255, 190, 90)),
+            };
+            let reply = info.stage == Stage::Reply;
+            let y = b.height as i32 - if reply { 46 } else { 30 };
+            let row = Rect {
+                x: 20,
+                y,
+                width: 66,
+                height: 18,
+            };
+            self.text(
+                &mut p,
+                row,
+                label,
+                color,
+                (12., Weight::BOLD, Align::Left),
+                TextMode::Label,
+            );
+            let elapsed = if info.stage == Stage::Working {
+                self.text(
+                    &mut p,
+                    Rect {
+                        x: b.width as i32 - 76,
+                        width: 54,
+                        ..row
+                    },
+                    &format!("{}s", info.since.elapsed().as_secs()),
+                    MUTED,
+                    (12., Weight::MEDIUM, Align::Right),
+                    TextMode::Label,
+                );
+                58
+            } else {
+                0
+            };
+            self.text(
+                &mut p,
+                Rect {
+                    x: 90,
+                    y,
+                    width: b.width.saturating_sub(108 + elapsed),
+                    height: if reply { 36 } else { 18 },
+                },
+                &info.text,
+                INK,
+                (13., Weight::NORMAL, Align::Left),
+                if reply {
+                    TextMode::Reply
+                } else {
+                    TextMode::Label
+                },
+            );
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(r) = layout.stop.or(layout.pause).or(layout.resume)
+            && let Some(bg) = rounded(r, 12.)
+        {
+            let x = r.x as f32;
+            let y = r.y as f32;
+            if layout.pause.is_some() {
+                fill(&mut p, &bg, Color::rgb(175, 91, 22));
+                for left in [11, 20] {
+                    if let Some(path) = rounded(
+                        Rect {
+                            x: r.x + left,
+                            y: r.y + 10,
+                            width: 5,
+                            height: 16,
+                        },
+                        1.5,
+                    ) {
+                        fill(&mut p, &path, WHITE);
+                    }
+                }
+            } else if layout.resume == Some(r) {
+                fill(&mut p, &bg, Color::rgb(24, 136, 87));
+                let mut play = PathBuilder::new();
+                play.move_to(x + 13., y + 9.);
+                play.line_to(x + 27., y + 18.);
+                play.line_to(x + 13., y + 27.);
+                play.close();
+                fill(&mut p, &play.finish().unwrap(), WHITE);
+            } else {
+                fill(&mut p, &bg, Color::rgb(200, 30, 30));
+                if let Some(square) = rounded(inset(r, 11, 11), 2.5) {
+                    fill(&mut p, &square, WHITE);
+                }
+            }
+        }
         for (rect, label, background, foreground) in [
+            #[cfg(not(target_os = "macos"))]
             (layout.stop, BTN_STOP, Color::rgb(200, 30, 30), WHITE),
+            #[cfg(not(target_os = "macos"))]
             (layout.resume, BTN_RESUME, ACCENT, WHITE),
             (layout.confirm, BTN_CONFIRM, INK, Color::rgb(20, 21, 24)),
             (layout.cancel, BTN_CANCEL, Color::rgb(39, 42, 48), INK),
@@ -495,7 +608,7 @@ impl Renderer {
                     label,
                     foreground,
                     (14.0, Weight::BOLD, Align::Center),
-                    false,
+                    TextMode::Label,
                 );
             }
         }

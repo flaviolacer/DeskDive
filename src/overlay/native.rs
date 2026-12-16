@@ -113,6 +113,15 @@ impl Events {
     }
 }
 
+fn interrupts(event: &OverlayEvent) -> bool {
+    match event {
+        OverlayEvent::StopClicked => true,
+        #[cfg(target_os = "macos")]
+        OverlayEvent::PauseClicked => true,
+        _ => false,
+    }
+}
+
 enum Command {
     Present(Scene),
     Hide,
@@ -400,6 +409,15 @@ impl<S: Surfaces> Hud<S> {
         let state = scene.pill.clone();
         let now = Instant::now();
         let countdown = state.countdown(now);
+        #[cfg(target_os = "macos")]
+        let countdown = countdown.or_else(|| {
+            self.layout
+                .as_ref()?
+                .feedback
+                .as_ref()
+                .filter(|info| info.stage == crate::settings::feedback::Stage::Working)
+                .map(|info| info.since.elapsed().as_secs().to_string())
+        });
         let mut repaint = self.countdown != countdown;
         if let PillState::Reviewing(prompt) = &state
             && now >= prompt.deadline
@@ -417,7 +435,7 @@ impl<S: Surfaces> Hud<S> {
                         .layout
                         .as_ref()
                         .and_then(|layout| layout.hit_test(&state, x, y, Instant::now()))
-                        && (self.hidden == 0 || event == OverlayEvent::StopClicked)
+                        && (self.hidden == 0 || interrupts(&event))
                     {
                         self.emit(event)?;
                     }

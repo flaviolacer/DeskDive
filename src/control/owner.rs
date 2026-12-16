@@ -122,8 +122,7 @@ impl Owner {
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                     #[cfg(target_os = "macos")]
                     if self.bar_turn {
-                        crate::settings::history::finish("Timed out");
-                        crate::settings::notice(if self.pending.is_some() {
+                        self.fail_bar(if self.pending.is_some() {
                             "Confirmation expired"
                         } else {
                             "Model timed out"
@@ -241,14 +240,29 @@ impl Owner {
         match event {
             #[cfg(target_os = "macos")]
             OverlayEvent::SettingsClicked | OverlayEvent::HistoryClicked => {
-                if !matches!(self.status.state, Reviewing | Terminated)
-                    && self.interrupt(Paused).await.is_ok()
-                {
+                if !matches!(self.status.state, Reviewing | Terminated) {
+                    self.pause_bar(if event == OverlayEvent::HistoryClicked {
+                        "History opened during command"
+                    } else {
+                        "Settings opened during command"
+                    });
+                    if self.interrupt(Paused).await.is_err() {
+                        return;
+                    }
                     if event == OverlayEvent::HistoryClicked {
                         crate::settings::show_history();
                     } else {
                         crate::settings::show();
                     }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            OverlayEvent::PauseClicked => {
+                if matches!(self.status.state, Running | Listening) {
+                    self.pause_bar(
+                        "Command cancelled. Play returns to Ready without replaying it.",
+                    );
+                    let _ = self.interrupt(Paused).await;
                 }
             }
             OverlayEvent::StopClicked => {
@@ -304,7 +318,7 @@ impl Owner {
         if event.source == InputSource::Synthetic {
             return;
         }
-        let takeover = match event.kind {
+        let takeover = match &event.kind {
             InputKind::Key { key, pressed: true }
                 if key.eq_ignore_ascii_case("Escape") || key.eq_ignore_ascii_case("Esc") =>
             {
@@ -320,19 +334,26 @@ impl Owner {
                 }
                 self.status.state == Reviewing
             }
-            InputKind::Key { pressed, .. } => pressed,
+            InputKind::Key { pressed, .. } => *pressed,
             // While reviewing, the user owns the pointer and must reach the Pill.
             InputKind::Motion { dx, dy } => {
-                self.status.state == Running && dx.hypot(dy) > self.config.deadband_px
+                self.status.state == Running && dx.hypot(*dy) > self.config.deadband_px
             }
             InputKind::Button {
                 pressed,
                 on_overlay,
                 ..
-            } => pressed && !on_overlay,
-            InputKind::Scroll { delta } => delta != 0,
+            } => *pressed && !on_overlay,
+            InputKind::Scroll { delta } => *delta != 0,
         };
         if takeover && matches!(self.status.state, Running | Reviewing) {
+            #[cfg(target_os = "macos")]
+            self.pause_bar(match event.kind {
+                InputKind::Motion { .. } => "Pointer moved. Command interrupted.",
+                InputKind::Button { .. } => "Click outside DeskDive. Command interrupted.",
+                InputKind::Scroll { .. } => "Scrolling detected. Command interrupted.",
+                InputKind::Key { .. } => "Keyboard input detected. Command interrupted.",
+            });
             let _ = self.interrupt(Paused).await;
         }
     }
@@ -358,6 +379,8 @@ impl Owner {
         }
         if matches!(self.status.state, Terminated | Paused | Editing) {
             self.last_escape = None;
+            #[cfg(target_os = "macos")]
+            crate::settings::notice("");
             self.status.state = Ready;
             self.listen();
             self.present().await?;
@@ -365,11 +388,25 @@ impl Owner {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    fn fail_bar(&mut self, reason: &str) {
+        self.bar_turn = false;
+        crate::settings::history::finish(reason);
+        crate::settings::notice(reason);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pause_bar(&mut self, reason: &str) {
+        if self.bar_turn {
+            crate::settings::history::finish(reason);
+            crate::settings::feedback::show(crate::settings::feedback::Stage::Paused, reason);
+            self.bar_turn = false;
+        }
+    }
+
     fn retire_generation(&mut self) {
         #[cfg(target_os = "macos")]
-        if self.bar_turn {
-            crate::settings::history::finish("Interrupted");
-        }
+        self.pause_bar("Command interrupted");
         self.bar_turn = false;
         self.repeats.reset();
         self.token.cancel();
@@ -478,8 +515,9 @@ impl Owner {
                 if result.is_err() {
                     #[cfg(target_os = "macos")]
                     if self.bar_turn {
-                        crate::settings::history::finish("Capture failed");
-                        crate::settings::notice("Capture failed · check display");
+                        self.fail_bar(
+                            "Capture failed. Check the display and Screen Recording permission.",
+                        );
                     }
                     let _ = self.interrupt(Paused).await;
                 }
@@ -679,6 +717,10 @@ impl Owner {
     }
 
     fn execute(&mut self, update: Update, reply: Destination) {
+        #[cfg(target_os = "macos")]
+        if self.bar_turn {
+            crate::settings::feedback::action(&update);
+        }
         let entering = self.status.state != Running;
         self.status.state = Running;
         if let Some(changes) = canvas::changes(&update) {

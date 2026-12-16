@@ -102,9 +102,22 @@ Request a fresh observation with `monitor_id` to capture one display.
 ### Command bar settings on macOS
 
 In this branch, start `deskdive mcp` or `deskdive run --text-only` without
-`--config`. Click the gear beside **Stop**. If the bar has no Brain yet,
+`--config`. Click the gear on the right. If the bar has no Brain yet,
 clicking the input also opens **DeskDive Settings**. The controller pauses
 while the panel is open. Close the panel before resuming MCP automation.
+
+The row below the editor shows the current stage and elapsed time, then
+a reply preview or an error. Open the clock for the full stored CLI reply.
+The button immediately after the editor changes with the session state.
+
+- The red square stops the session when ready, editing or reviewing.
+- The amber pause button cancels active work and pauses the session.
+- The green play button returns to Ready. It never replays a cancelled
+  command. Press ↑ in the editor to review a stored command before retrying.
+
+Double Escape stops the session. Keyboard input, pointer movement beyond
+the takeover threshold, scrolling or a click outside the bar can interrupt
+a running command. The bar reports the reason when this happens.
 
 Drag the status dot or the label on the left to move the bar between
 displays. Settings and History open on the same display as the bar.
@@ -162,7 +175,7 @@ multiline input from the macOS command bar require local confirmation.
 #### Editing commands on macOS
 
 While editing, use ⌘A to select all, ⌘C to copy, ⌘X to cut and ⌘V to
-paste plain text. Line breaks and tabs become spaces. Press Enter to send
+paste plain text. Line breaks and tabs become spaces. Release Enter to send
 or Escape to discard the draft. Use ⌘Z to undo and ⇧⌘Z to redo within
 the current draft.
 
