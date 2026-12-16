@@ -150,6 +150,12 @@ fn screenshot(screen: &Screen, hud: Option<Hud>) -> Result<CGImage, DesktopError
             &mut status,
         )
     };
+    if raw.is_null() && status == i64::MIN {
+        return Err(DesktopError::Backend(format!(
+            "ScreenCaptureKit display {}: incomplete HUD window exclusion",
+            screen.id
+        )));
+    }
     if raw.is_null() {
         return Err(DesktopError::Backend(format!(
             "ScreenCaptureKit display {} (error {status})",
@@ -312,6 +318,42 @@ pub(super) fn active_window(screens: &[Screen]) -> Option<WindowInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires macOS 14+, screen recording permission and a visible window"]
+    fn screen_capture_kit_requires_complete_hud_exclusion() {
+        assert!(unsafe { dd_has_screenshots() });
+        let display = screens().unwrap()[0];
+        let grab = |ids| {
+            screenshot(
+                &display,
+                Some(Hud {
+                    ids,
+                    pill: CGRect::default(),
+                }),
+            )
+        };
+        // Pick an ID that ScreenCaptureKit actually exposes. The Quartz
+        // list can also include system windows that aren't shareable.
+        let windows = window::create_window_list(window::kCGWindowListOptionOnScreenOnly, 0)
+            .unwrap()
+            .get_all_values();
+        let visible = windows
+            .into_iter()
+            .map(|id| id as usize as u32)
+            .filter(|&id| id != 0)
+            .find(|&id| grab([id, 0]).is_ok())
+            .expect("a shareable window");
+        grab([0, visible]).unwrap();
+        for ids in [
+            [visible, u32::MAX],
+            [u32::MAX, visible],
+            [u32::MAX, u32::MAX - 1],
+        ] {
+            assert!(matches!(grab(ids), Err(DesktopError::Backend(msg))
+                if msg.contains("incomplete HUD window exclusion")));
+        }
+    }
 
     // Opt in on a Mac with two active displays and screen recording permission.
     // No pixels leave this process.
