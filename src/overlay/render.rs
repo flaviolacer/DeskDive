@@ -25,6 +25,10 @@ pub struct RenderedScene {
 pub(super) struct Renderer {
     fonts: FontSystem,
     cache: SwashCache,
+    #[cfg(target_os = "macos")]
+    pub(super) selection: super::native::editor::Selection,
+    #[cfg(target_os = "macos")]
+    scroll_x: i32,
 }
 
 fn paint(color: Color) -> Paint<'static> {
@@ -115,6 +119,10 @@ impl Renderer {
         Self {
             fonts: FontSystem::new(),
             cache: SwashCache::new(),
+            #[cfg(target_os = "macos")]
+            selection: Default::default(),
+            #[cfg(target_os = "macos")]
+            scroll_x: 0,
         }
     }
 
@@ -133,14 +141,20 @@ impl Renderer {
         }
         let (size, weight, align) = style;
         let mut buffer = Buffer::new_empty(Metrics::new(size, b.height as f32));
-        buffer.set_size(Some(b.width as f32), Some(b.height as f32));
+        let scrolling = cfg!(target_os = "macos") && editing;
+        buffer.set_size(
+            (!scrolling).then_some(b.width as f32),
+            Some(b.height as f32),
+        );
         buffer.set_wrap(Wrap::None);
         let limit = EllipsizeHeightLimit::Lines(1);
-        buffer.set_ellipsize(if editing {
-            Ellipsize::Start(limit)
-        } else {
-            Ellipsize::End(limit)
-        });
+        if !scrolling {
+            buffer.set_ellipsize(if editing {
+                Ellipsize::Start(limit)
+            } else {
+                Ellipsize::End(limit)
+            });
+        }
         buffer.set_text(
             text.lines().next().unwrap_or_default(),
             &Attrs::new().weight(weight),
@@ -152,11 +166,53 @@ impl Renderer {
             .layout_runs()
             .next()
             .map_or(0, |r| r.line_w.ceil() as i32);
+        #[cfg(target_os = "macos")]
+        let (width, offset) = if editing && let Some(run) = buffer.layout_runs().next() {
+            use cosmic_text::Cursor;
+            let anchor = self.selection.anchor;
+            let caret = self.selection.caret;
+            let cursor = run
+                .cursor_position(&Cursor::new(0, caret))
+                .unwrap_or(run.line_w)
+                .round() as i32;
+            let visible = (b.width as i32 - 2).max(0);
+            self.scroll_x = self
+                .scroll_x
+                .min((width - visible).max(0))
+                .clamp((cursor - visible).max(0), cursor.max(0));
+            if anchor != caret {
+                for (left, span) in run.highlight(
+                    Cursor::new(0, anchor.min(caret)),
+                    Cursor::new(0, anchor.max(caret)),
+                ) {
+                    let start = (left - self.scroll_x as f32).max(0.);
+                    let end = (left + span - self.scroll_x as f32).min(b.width as f32);
+                    if let Some(rect) = tiny_skia::Rect::from_xywh(
+                        b.x as f32 + start,
+                        b.y as f32 + 8.,
+                        end - start,
+                        20.,
+                    ) {
+                        pixels.fill_rect(
+                            rect,
+                            &paint(Color::rgb(48, 88, 148)),
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+            }
+            (cursor - self.scroll_x, self.scroll_x)
+        } else {
+            (width, 0)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let offset = 0;
         let (pw, ph) = (pixels.width() as i32, pixels.height() as i32);
         let dst = pixels.data_mut();
         buffer.draw(&mut self.fonts, &mut self.cache, color, |x, y, w, h, c| {
             for py in y..y + h as i32 {
-                for px in x..x + w as i32 {
+                for px in x - offset..x - offset + w as i32 {
                     let (dx, dy) = (b.x + px, b.y + py);
                     if px < 0
                         || py < 0

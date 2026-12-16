@@ -26,6 +26,8 @@ struct TestSurfaces {
     lost_target: bool,
     inputs: Vec<UiInput>,
     canvas_updates: usize,
+    #[cfg(target_os = "macos")]
+    clipboard: Option<String>,
 }
 
 impl Surfaces for TestSurfaces {
@@ -51,6 +53,19 @@ impl Surfaces for TestSurfaces {
         }
         self.editing = editing;
         Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    fn read_clipboard(&mut self) -> Option<String> {
+        self.clipboard.clone()
+    }
+    #[cfg(target_os = "macos")]
+    fn write_clipboard(&mut self, text: &str) -> bool {
+        if let Some(s) = self.clipboard.as_mut() {
+            *s = text.into();
+            true
+        } else {
+            false
+        }
     }
     fn poll(&mut self) -> ResultOf<Vec<UiInput>> {
         Ok(std::mem::take(&mut self.inputs))
@@ -236,4 +251,54 @@ fn scene_origin_is_independent_of_workspace_origin() {
         to: NormPoint { x: 0.0, y: 0.0 },
     });
     assert!(renderer.render(&s, SCREEN, "").is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn paste_and_cut_require_explicit_submit_and_successful_copy() {
+    use UiInput::Edit as key;
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Editing)).unwrap();
+    hud.windows.clipboard = Some("Olá\r\nmundo\t👩‍💻".into());
+    hud.windows.inputs = vec![
+        key(Edit::Paste),
+        key(Edit::Move {
+            right: false,
+            extend: true,
+            edge: false,
+        }),
+        key(Edit::Copy),
+    ];
+    hud.poll().unwrap();
+    assert_eq!(hud.command, "Olá mundo 👩‍💻");
+    assert_eq!(hud.windows.clipboard.as_deref(), Some("👩‍💻"));
+    hud.windows.clipboard = None;
+    hud.windows.inputs = vec![key(Edit::Cut), key(Edit::Paste)];
+    hud.poll().unwrap();
+    assert_eq!(hud.command, "Olá mundo 👩‍💻");
+    hud.windows.clipboard = Some(String::new());
+    hud.windows.inputs = vec![key(Edit::Cut)];
+    hud.poll().unwrap();
+    assert_eq!(hud.command, "Olá mundo ");
+    assert_eq!(hud.windows.clipboard.as_deref(), Some("👩‍💻"));
+    hud.windows.inputs = vec![
+        key(Edit::Undo),
+        key(Edit::SelectAll),
+        UiInput::Text("novo".into()),
+        key(Edit::Undo),
+    ];
+    hud.poll().unwrap();
+    assert_eq!(hud.command, "Olá mundo 👩‍💻");
+    assert!(events.next().now_or_never().is_none());
+    hud.windows.inputs = vec![key(Edit::Redo), UiInput::Enter];
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::SubmitCommand("novo".into())
+    );
+    hud.present(scene(PillState::Editing)).unwrap();
+    hud.windows.inputs = vec![key(Edit::Undo)];
+    hud.poll().unwrap();
+    assert!(hud.command.is_empty());
 }

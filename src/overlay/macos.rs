@@ -119,6 +119,14 @@ impl Surfaces for Panels {
         self.call(move |windows| windows.set_editing(editing))
     }
 
+    fn read_clipboard(&mut self) -> Option<String> {
+        self.call(|_| Ok(appkit::read_clipboard())).ok().flatten()
+    }
+    fn write_clipboard(&mut self, text: &str) -> bool {
+        let text = text.to_owned();
+        self.call(move |_| Ok(appkit::write_clipboard(&text)))
+            .unwrap_or(false)
+    }
     fn poll(&mut self) -> Result<Vec<UiInput>, OverlayError> {
         self.call(|windows| Ok(std::mem::take(&mut windows.events)))
     }

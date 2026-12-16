@@ -159,6 +159,17 @@ A task allows up to eight actions and a final answer within the session
 deadline. Switching apps manually can interrupt the sequence. Enter and
 multiline input from the macOS command bar require local confirmation.
 
+#### Editing commands on macOS
+
+While editing, use ⌘A to select all, ⌘C to copy, ⌘X to cut and ⌘V to
+paste plain text. Line breaks and tabs become spaces. Press Enter to send
+or Escape to discard the draft. Use ⌘Z to undo and ⇧⌘Z to redo within
+the current draft.
+
+← and → move by one character. Hold Shift to extend the selection or
+Command to jump to the start or end. Combine both modifiers to select
+to the start or end of the command.
+
 #### History & Memory
 
 Use ↑ and ↓ in the editor to browse recent CLI commands and return to

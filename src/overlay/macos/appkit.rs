@@ -4,6 +4,7 @@ use crate::desktop::macos::{
     HUD, Hud, capture_capabilities,
     objc::{Id, class, msg, sel_registerName},
 };
+use crate::overlay::native::editor::Edit;
 use core_graphics::{
     display::{
         CGDisplayRegisterReconfigurationCallback, CGDisplayRemoveReconfigurationCallback, CGPoint,
@@ -24,6 +25,7 @@ unsafe extern "C" {
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
     static NSDeviceRGBColorSpace: Id;
+    static NSPasteboardTypeString: Id;
 }
 unsafe extern "C" {
     fn dd_bar_frame(panel: Id, frame: *mut CGRect);
@@ -37,6 +39,37 @@ unsafe extern "C" {
         implementation: extern "C" fn(Id, Id) -> bool,
         types: *const c_char,
     ) -> bool;
+}
+
+// Called on the AppKit thread only for explicit editor shortcuts.
+pub(super) fn read_clipboard() -> Option<String> {
+    unsafe {
+        let board = msg!(class(c"NSPasteboard"), c"generalPasteboard", Id);
+        let value = msg!(board,c"stringForType:",Id,Id=>NSPasteboardTypeString);
+        if value.is_null() {
+            return None;
+        }
+        let bytes = msg!(value, c"UTF8String", *const c_char);
+        if bytes.is_null() {
+            return None;
+        }
+        Some(CStr::from_ptr(bytes).to_string_lossy().into_owned())
+    }
+}
+pub(super) fn write_clipboard(text: &str) -> bool {
+    let Ok(value) = std::ffi::CString::new(text) else {
+        return false;
+    };
+    unsafe {
+        let string =
+            msg!(class(c"NSString"),c"stringWithUTF8String:",Id,*const c_char=>value.as_ptr());
+        if string.is_null() {
+            return false;
+        }
+        let board = msg!(class(c"NSPasteboard"), c"generalPasteboard", Id);
+        msg!(board, c"clearContents", isize);
+        msg!(board,c"setString:forType:",bool,Id=>string,Id=>NSPasteboardTypeString)
+    }
 }
 
 static REDRAW: AtomicBool = AtomicBool::new(false);
@@ -417,29 +450,63 @@ impl Windows {
                         (self.bounds.size.height - drag.offset.y).floor() as i32,
                     )
                 }
-                10 if self.editing => match msg!(event, c"keyCode", u16) {
-                    KeyCode::UP_ARROW => UiInput::Recall(true),
-                    KeyCode::DOWN_ARROW => UiInput::Recall(false),
-                    KeyCode::DELETE => UiInput::Backspace,
-                    KeyCode::ESCAPE => UiInput::Escape,
-                    KeyCode::RETURN | KeyCode::ANSI_KEYPAD_ENTER => UiInput::Enter,
-                    _ => {
-                        let chars = msg!(event, c"characters", Id);
-                        let text = msg!(chars, c"UTF8String", *const c_char);
-                        if text.is_null() {
-                            return true;
+                10 if self.editing => {
+                    let key = msg!(event, c"keyCode", u16);
+                    let flags = msg!(event, c"modifierFlags", usize);
+                    let shift = flags & (1 << 17) != 0;
+                    let cmd = flags & (1 << 20) != 0;
+                    let other = flags & ((1 << 18) | (1 << 19)) != 0;
+                    match key {
+                        KeyCode::LEFT_ARROW | KeyCode::RIGHT_ARROW if !other => {
+                            UiInput::Edit(Edit::Move {
+                                right: key == KeyCode::RIGHT_ARROW,
+                                extend: shift,
+                                edge: cmd,
+                            })
                         }
-                        let text = CStr::from_ptr(text).to_string_lossy();
-                        if text.is_empty()
-                            || text
-                                .chars()
-                                .any(|c| c.is_control() || ('\u{f700}'..='\u{f8ff}').contains(&c))
-                        {
-                            return true;
+                        _ if cmd && !other => {
+                            let chars = msg!(event, c"charactersIgnoringModifiers", Id);
+                            let bytes = msg!(chars, c"UTF8String", *const c_char);
+                            if bytes.is_null() {
+                                return true;
+                            }
+                            let letter = CStr::from_ptr(bytes).to_bytes();
+                            let edit = match (letter, shift) {
+                                (b"a" | b"A", false) => Edit::SelectAll,
+                                (b"c" | b"C", false) => Edit::Copy,
+                                (b"x" | b"X", false) => Edit::Cut,
+                                (b"v" | b"V", false) => Edit::Paste,
+                                (b"z" | b"Z", false) => Edit::Undo,
+                                (b"z" | b"Z", true) => Edit::Redo,
+                                _ => return false,
+                            };
+                            UiInput::Edit(edit)
                         }
-                        UiInput::Text(text.into_owned())
+                        _ if cmd => return false,
+                        KeyCode::FORWARD_DELETE => UiInput::Edit(Edit::Delete),
+                        KeyCode::UP_ARROW => UiInput::Recall(true),
+                        KeyCode::DOWN_ARROW => UiInput::Recall(false),
+                        KeyCode::DELETE => UiInput::Backspace,
+                        KeyCode::ESCAPE => UiInput::Escape,
+                        KeyCode::RETURN | KeyCode::ANSI_KEYPAD_ENTER => UiInput::Enter,
+                        _ => {
+                            let chars = msg!(event, c"characters", Id);
+                            let text = msg!(chars, c"UTF8String", *const c_char);
+                            if text.is_null() {
+                                return true;
+                            }
+                            let text = CStr::from_ptr(text).to_string_lossy();
+                            if text.is_empty()
+                                || text.chars().any(|c| {
+                                    c.is_control() || ('\u{f700}'..='\u{f8ff}').contains(&c)
+                                })
+                            {
+                                return true;
+                            }
+                            UiInput::Text(text.into_owned())
+                        }
                     }
-                },
+                }
                 _ => return false,
             };
             self.events.push(input);

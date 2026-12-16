@@ -7,8 +7,12 @@ use tokio::sync::{broadcast, oneshot};
 
 use super::{render::Renderer, *};
 
+#[cfg(target_os = "macos")]
+pub(super) mod editor;
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "macos")]
+use editor::{Edit, Editor};
 
 type ResultOf<T> = Result<T, OverlayError>;
 
@@ -26,6 +30,14 @@ pub(super) trait Surfaces {
     ) -> ResultOf<()>;
     fn set_visible(&mut self, visible: bool) -> ResultOf<()>;
     fn set_editing(&mut self, editing: bool) -> ResultOf<()>;
+    #[cfg(target_os = "macos")]
+    fn read_clipboard(&mut self) -> Option<String> {
+        None
+    }
+    #[cfg(target_os = "macos")]
+    fn write_clipboard(&mut self, _text: &str) -> bool {
+        false
+    }
     fn poll(&mut self) -> ResultOf<Vec<UiInput>>;
 }
 
@@ -61,6 +73,8 @@ pub(super) enum UiInput {
     Text(String),
     #[cfg(target_os = "macos")]
     Recall(bool),
+    #[cfg(target_os = "macos")]
+    Edit(Edit),
     #[cfg(target_os = "macos")]
     Reuse(String),
     Backspace,
@@ -221,6 +235,8 @@ struct Hud<S> {
     editing: bool,
     #[cfg(target_os = "macos")]
     recall: Recall,
+    #[cfg(target_os = "macos")]
+    editor: Editor,
     command: String,
     countdown: Option<String>,
     answered: Option<u64>,
@@ -244,6 +260,8 @@ impl<S: Surfaces> Hud<S> {
             editing: false,
             #[cfg(target_os = "macos")]
             recall: Recall::default(),
+            #[cfg(target_os = "macos")]
+            editor: Editor::default(),
             command: String::new(),
             countdown: None,
             answered: None,
@@ -289,6 +307,13 @@ impl<S: Surfaces> Hud<S> {
                 self.recall = Recall::default();
             }
             self.command.clear();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !editing || !self.editing {
+                self.editor.reset(&self.command);
+            }
+            self.renderer.selection = self.editor.selection;
         }
         let layout = if workspace == self.workspace
             && self
@@ -337,6 +362,11 @@ impl<S: Surfaces> Hud<S> {
                 self.windows.set_editing(false)?;
             }
             self.editing = false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.editor.reset("");
+            self.recall = Recall::default();
         }
         Ok(std::mem::take(&mut self.command))
     }
@@ -402,13 +432,51 @@ impl<S: Surfaces> Hud<S> {
                 UiInput::Recall(up) if self.editing => {
                     self.recall
                         .navigate(up, &mut self.command, crate::settings::history::command);
+                    self.editor.reset(&self.command);
+                    repaint = true;
+                }
+                #[cfg(target_os = "macos")]
+                UiInput::Edit(edit) if self.editing => {
+                    let text = &mut self.command;
+                    match edit {
+                        Edit::Copy | Edit::Cut => {
+                            let selected = self.editor.selected(text);
+                            if !selected.is_empty()
+                                && self.windows.write_clipboard(selected)
+                                && matches!(edit, Edit::Cut)
+                            {
+                                self.editor.delete(text, false);
+                            }
+                        }
+                        Edit::Paste => {
+                            if let Some(value) = self.windows.read_clipboard() {
+                                self.editor.insert(text, &value);
+                            }
+                        }
+                        Edit::SelectAll => self.editor.select_all(text),
+                        Edit::Move {
+                            right,
+                            extend,
+                            edge,
+                        } => self.editor.move_caret(text, right, extend, edge),
+                        Edit::Undo | Edit::Redo => {
+                            self.editor.undo(text, matches!(edit, Edit::Redo))
+                        }
+                        Edit::Delete => self.editor.delete(text, true),
+                    }
                     repaint = true;
                 }
                 UiInput::Text(s) if self.editing => {
+                    #[cfg(target_os = "macos")]
+                    self.editor.insert(&mut self.command, &s);
+                    #[cfg(not(target_os = "macos"))]
                     self.command.extend(s.chars().filter(|c| !c.is_control()));
                     repaint = true;
                 }
                 UiInput::Backspace if self.editing => {
+                    #[cfg(target_os = "macos")]
+                    self.editor.delete(&mut self.command, false);
+                    #[cfg(not(target_os = "macos"))]
                     self.command.pop();
                     repaint = true;
                 }
@@ -431,6 +499,10 @@ impl<S: Surfaces> Hud<S> {
             }
         }
         if repaint && let Some(layout) = &self.layout {
+            #[cfg(target_os = "macos")]
+            {
+                self.renderer.selection = self.editor.selection;
+            }
             let pill = self.renderer.pill(&state, layout, &self.command)?;
             self.windows
                 .draw(None, &pill, self.workspace, layout.bounds)?;
