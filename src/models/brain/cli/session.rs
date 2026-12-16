@@ -1,0 +1,444 @@
+//! A task owns the planner and drops it on cancellation, error or completion.
+//! No implicit retry after a turn: replay could repeat a desktop operation.
+use super::*;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+
+pub(super) enum Planner {
+    Once,
+    Live(Box<Session>),
+}
+pub(super) struct Session {
+    stream: Option<Stream>,
+    dir: TempDir,
+    home: TempDir,
+    id: Option<String>,
+    turns: usize,
+}
+impl Planner {
+    pub(super) fn new(cli: &Cli) -> Result<Self> {
+        let home = tempfile::tempdir().map_err(|_| unavailable())?;
+        if cli.kind == Kind::Codex {
+            // The app server has no --ignore-user-config. Keep user MCP servers,
+            // hooks, plugins and transcripts outside this isolated instance.
+            let auth = env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| env::home_dir().map(|d| d.join(".codex")))
+                .map(|d| d.join("auth.json"));
+            let Some(auth) = auth.filter(|p| p.is_absolute() && p.is_file()) else {
+                // Preserve login methods that cannot be isolated this way.
+                return Ok(Self::Once);
+            };
+            std::os::unix::fs::symlink(auth, home.path().join("auth.json"))
+                .map_err(|_| unavailable())?;
+        }
+        Ok(Self::Live(Box::new(Session {
+            stream: None,
+            dir: tempfile::tempdir().map_err(|_| unavailable())?,
+            home,
+            id: None,
+            turns: 0,
+        })))
+    }
+    pub(super) fn started(&self) -> bool {
+        matches!(self,Self::Live(s) if s.turns>0)
+    }
+    pub(super) async fn decide(
+        &mut self,
+        cli: &Cli,
+        prompt: &str,
+        screen: Option<String>,
+    ) -> Result<Decision> {
+        let Self::Live(s) = self else {
+            return cli.decide(prompt, screen).await;
+        };
+        let mut cmd = cli.command(s.dir.path());
+        let start = std::time::Instant::now();
+        let decision = match cli.kind {
+            Kind::Dsh => {
+                // headless is one process per turn. Keep only the task's private store.
+                cmd.env("DSH_HOME", s.home.path());
+                cli.dsh_command(s.dir.path(), &mut cmd)?;
+                cmd.arg("--json");
+                if let Some(id) = &s.id {
+                    cmd.arg("--session-id").arg(id);
+                }
+                cmd.arg("-");
+                let raw = run(
+                    cmd,
+                    Cli::dsh_input(prompt.as_bytes().to_vec(), screen).await?,
+                )
+                .await?;
+                let event: Value = serde_json::from_str(
+                    raw.lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .ok_or_else(invalid)?,
+                )
+                .map_err(|_| invalid())?;
+                let id = event["sessionId"].as_str().ok_or_else(invalid)?;
+                if event["type"] != "final"
+                    || id.is_empty()
+                    || id.starts_with('-')
+                    || id.len() > 256
+                    || s.id.as_ref().is_some_and(|old| old != id)
+                {
+                    return Err(invalid());
+                }
+                if event["reason"]["kind"] == "error" {
+                    return Err(cli_failure(
+                        event["reason"]["error"]["message"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .as_bytes(),
+                    ));
+                }
+                s.id = Some(id.to_owned());
+                parse(cli.kind, event["text"].as_str().ok_or_else(invalid)?)?
+            }
+            Kind::Claude => {
+                if s.stream.is_none() {
+                    cli.claude_command(&mut cmd);
+                    s.stream = Some(Stream::spawn(cmd)?);
+                }
+                let stream = s.stream.as_mut().ok_or_else(invalid)?;
+                stream.write(&Cli::claude_input(prompt, screen)).await?;
+                loop {
+                    let v = stream.next().await?;
+                    if v["type"] == "result" {
+                        if v["is_error"] == true {
+                            return Err(cli_failure(
+                                v["result"].as_str().unwrap_or_default().as_bytes(),
+                            ));
+                        }
+                        break parse(cli.kind, &v.to_string())?;
+                    }
+                }
+            }
+            Kind::Codex => s.codex(cli, cmd, prompt, screen).await?,
+        };
+        s.turns += 1;
+        if metrics() {
+            eprintln!(
+                "dd-metric planner turn={} ms={}",
+                s.turns,
+                start.elapsed().as_millis()
+            );
+        }
+        Ok(decision)
+    }
+}
+fn metrics() -> bool {
+    env::var_os("DESKDIVE_CLI_METRICS").is_some()
+}
+
+struct Stream {
+    _child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    stderr: tokio::task::JoinHandle<std::io::Result<Vec<u8>>>,
+    seq: u64,
+}
+impl Stream {
+    fn spawn(mut cmd: Command) -> Result<Self> {
+        let mut child = cmd
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|_| unavailable())?;
+        Ok(Self {
+            input: child.stdin.take().ok_or_else(invalid)?,
+            output: BufReader::new(child.stdout.take().ok_or_else(invalid)?),
+            stderr: tokio::spawn(diagnostic_tail(child.stderr.take().ok_or_else(invalid)?)),
+            _child: child,
+            seq: 0,
+        })
+    }
+    async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.input
+            .write_all(bytes)
+            .await
+            .map_err(|_| unavailable())?;
+        self.input.flush().await.map_err(|_| unavailable())
+    }
+    async fn send(&mut self, v: Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&v).map_err(|_| invalid())?;
+        bytes.push(b'\n');
+        self.write(&bytes).await
+    }
+    async fn next(&mut self) -> Result<Value> {
+        let mut line = Vec::new();
+        let n = (&mut self.output)
+            .take(MAX_BYTES + 1)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|_| unavailable())?;
+        if n == 0 {
+            let tail = (&mut self.stderr)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+            return Err(cli_failure(&tail));
+        }
+        if n as u64 > MAX_BYTES {
+            return Err(invalid());
+        }
+        serde_json::from_slice(&line).map_err(|_| invalid())
+    }
+    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.seq += 1;
+        self.send(json!({"jsonrpc":"2.0","id":self.seq,"method":method,"params":params}))
+            .await?;
+        loop {
+            let v = self.next().await?;
+            if v.get("method").is_some() {
+                if v.get("id").is_some() {
+                    return Err(invalid());
+                }
+                continue;
+            }
+            if v["id"] != self.seq {
+                return Err(invalid());
+            }
+            if let Some(err) = v.get("error") {
+                return Err(cli_failure(
+                    err["message"].as_str().unwrap_or_default().as_bytes(),
+                ));
+            }
+            return v.get("result").cloned().ok_or_else(invalid);
+        }
+    }
+}
+
+impl Session {
+    async fn codex(
+        &mut self,
+        cli: &Cli,
+        mut cmd: Command,
+        prompt: &str,
+        screen: Option<String>,
+    ) -> Result<Decision> {
+        if self.stream.is_none() {
+            cmd.env("CODEX_HOME", self.home.path()).args([
+                "app-server",
+                "-c",
+                "web_search=\"disabled\"",
+            ]);
+            for flag in [
+                "apps",
+                "plugins",
+                "hooks",
+                "shell_tool",
+                "multi_agent",
+                "browser_use",
+            ] {
+                cmd.args(["--disable", flag]);
+            }
+            let mut stream = Stream::spawn(cmd)?;
+            stream
+                .rpc(
+                    "initialize",
+                    json!({"clientInfo":{"name":"deskdive","version":env!("CARGO_PKG_VERSION")}}),
+                )
+                .await?;
+            stream
+                .send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}))
+                .await?;
+            let mut params = json!({"ephemeral":true,"cwd":self.dir.path(),"sandbox":"read-only","approvalPolicy":"never"});
+            if !cli.model.is_empty() {
+                params["model"] = json!(cli.model)
+            }
+            let result = stream.rpc("thread/start", params).await?;
+            self.id = Some(
+                result["thread"]["id"]
+                    .as_str()
+                    .ok_or_else(invalid)?
+                    .to_owned(),
+            );
+            self.stream = Some(stream);
+        }
+        let stream = self.stream.as_mut().ok_or_else(invalid)?;
+        let thread = self.id.as_deref().ok_or_else(invalid)?;
+        let mut input = vec![json!({"type":"text","text":prompt,"text_elements":[]})];
+        if let Some(image) = screen {
+            input.push(json!({"type":"image","url":format!("data:image/jpeg;base64,{image}")}));
+        }
+        let mut params = json!({"threadId":thread,"input":input,"outputSchema":decision_schema()});
+        if !cli.effort.is_empty() {
+            params["effort"] = json!(cli.effort)
+        }
+        let started = stream.rpc("turn/start", params).await?;
+        let turn = started["turn"]["id"].as_str().ok_or_else(invalid)?;
+        let mut answer = None;
+        loop {
+            let v = stream.next().await?;
+            if v.get("id").is_some() {
+                return Err(invalid());
+            }
+            let p = &v["params"];
+            if p["threadId"] != thread {
+                continue;
+            }
+            match v["method"].as_str() {
+                Some("thread/tokenUsage/updated") if metrics() && p["turnId"] == turn => {
+                    let u = &p["tokenUsage"]["last"];
+                    eprintln!(
+                        "dd-metric usage total={} cached={} output={}",
+                        u["totalTokens"].as_u64().unwrap_or_default(),
+                        u["cachedInputTokens"].as_u64().unwrap_or_default(),
+                        u["outputTokens"].as_u64().unwrap_or_default()
+                    );
+                }
+                Some("item/completed")
+                    if p["turnId"] == turn && p["item"]["type"] == "agentMessage" =>
+                {
+                    answer = p["item"]["text"].as_str().map(str::to_owned);
+                }
+                Some("turn/completed") if p["turn"]["id"] == turn => {
+                    if p["turn"]["status"] != "completed" {
+                        let error = &p["turn"]["error"];
+                        if error["codexErrorInfo"] == "usageLimitExceeded" {
+                            return Err(ModelError::Transport("CLI usage limit".into()));
+                        }
+                        return Err(cli_failure(
+                            error["message"].as_str().unwrap_or_default().as_bytes(),
+                        ));
+                    }
+                    return parse(Kind::Codex, &answer.ok_or_else(invalid)?);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "Uses a local Codex login and two synthetic text turns"]
+    async fn codex_keeps_one_ephemeral_thread() {
+        let cli = Cli::new(Kind::Codex, "CLI default", "").unwrap();
+        let mut planner = Planner::new(&cli).unwrap();
+        let word = uuid::Uuid::new_v4().to_string();
+        planner
+            .decide(
+                &cli,
+                &format!("{FORMAT} Remember the code {word} for my next question. Reply OK."),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(planner.started());
+        let result = planner
+            .decide(
+                &cli,
+                "What code did I give you? Return just the exact code in text with tool done.",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.text, word);
+    }
+
+    fn mock(kind: Kind, dir: &Path, script: &str) -> Cli {
+        let binary = dir.join("mock");
+        std::fs::write(&binary, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Cli {
+            kind,
+            binary,
+            bundled: false,
+            model: String::new(),
+            effort: String::new(),
+            max_steps: 4,
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_stream_keeps_process_and_dsh_resumes_only_its_own_session() {
+        let dir = tempfile::tempdir().unwrap();
+        for (kind, script) in [
+            (
+                Kind::Claude,
+                r#"
+case "$*" in *--no-session-persistence*stream-json*) ;; *) exit 1;; esac
+i=0
+while IFS= read -r line; do
+ i=$((i+1))
+ echo '{"type":"system"}'
+ printf '{"type":"result","is_error":false,"result":"{\\"tool\\":\\"done\\",\\"arguments\\":\\"{}\\",\\"text\\":\\"%s\\"}"}\n' "$i"
+done"#,
+            ),
+            (
+                Kind::Dsh,
+                r#"
+cat >/dev/null
+case "$*" in *--permission-mode*read-only*never*--json*) ;; *) exit 1;; esac
+if test -f "$DSH_HOME/started"; then
+ case "$*" in *'--session-id session-test'*) i=2;; *) exit 2;; esac
+else
+ touch "$DSH_HOME/started"; i=1
+fi
+printf '{"type":"final","sessionId":"session-test","text":"{\\"tool\\":\\"done\\",\\"arguments\\":\\"{}\\",\\"text\\":\\"%s\\"}"}\n' "$i"
+"#,
+            ),
+        ] {
+            let cli = mock(kind, dir.path(), script);
+            for _ in 0..2 {
+                let mut planner = Planner::new(&cli).unwrap();
+                for i in 1..=2 {
+                    let decision =
+                        timeout(Duration::from_secs(3), planner.decide(&cli, "step", None))
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    assert_eq!(decision.text, i.to_string());
+                }
+            }
+        }
+    }
+    #[tokio::test]
+    async fn codex_reuses_one_thread_and_ignores_stale_items() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = mock(
+            Kind::Codex,
+            tmp.path(),
+            r#"
+test "$1" = app-server
+read -r line
+echo '{"id":1,"result":{}}'
+read -r line
+read -r line
+case "$line" in *'"ephemeral":true'*'"sandbox":"read-only"'*) ;; *) exit 1;; esac
+echo '{"id":2,"result":{"thread":{"id":"test"}}}'
+for i in 3 4; do
+ IFS= read -r line
+ case "$line" in *'"threadId":"test"'*) ;; *) exit 2;; esac
+ printf '{"id":%s,"result":{"turn":{"id":"t%s"}}}\n' "$i" "$i"
+ printf '{"method":"item/completed","params":{"threadId":"test","turnId":"t%s","item":{"type":"agentMessage","text":"{\\"tool\\":\\"done\\",\\"text\\":\\"%s\\",\\"arguments\\":\\"{}\\"}"}}}\n' "$i" "$i"
+ echo '{"method":"item/completed","params":{"threadId":"test","turnId":"old","item":{"type":"agentMessage","text":"invalid"}}}'
+ printf '{"method":"turn/completed","params":{"threadId":"test","turn":{"id":"t%s","status":"completed"}}}\n' "$i"
+done"#,
+        );
+        let mut planner = Planner::Live(Box::new(Session {
+            stream: None,
+            dir: tempfile::tempdir().unwrap(),
+            home: tempfile::tempdir().unwrap(),
+            id: None,
+            turns: 0,
+        }));
+        for i in 3..=4 {
+            let result = timeout(Duration::from_secs(3), planner.decide(&cli, "test", None))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.text, i.to_string());
+        }
+    }
+}
