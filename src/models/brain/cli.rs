@@ -696,6 +696,7 @@ impl Cli {
         let mut manual_check: Option<(Decision, Value)> = None;
         let mut guide = false;
         let mut rejected = false;
+        let mut focus_reply = None;
         for step in 0..=budget {
             let mut scene = tools::Scene::default();
             let observation = if step == 0 {
@@ -707,6 +708,7 @@ impl Cli {
             let mut geometry = None;
             let mut proof = evidence::Evidence {
                 guide,
+                remaining: budget - step,
                 ..Default::default()
             };
             let image = match observation {
@@ -755,6 +757,14 @@ impl Cli {
             } else {
                 actions.as_slice()
             };
+            let context = json!({
+                "conversation": conversation,
+                "task": task,
+                "steps": history,
+                "currentView": view,
+                "captureAndDisplayBoundsPx": geometry,
+                "availableTools": allowed.iter().map(|a| &a["name"]).collect::<Vec<_>>()
+            });
             let prompt = format!(
                 r#"{FORMAT}
 Conversation contains older user and assistant turns for context. Interpret
@@ -793,12 +803,15 @@ a target, account or command. If still ambiguous, ask a short specific question.
 Point targets use [0,1] from the top left of the whole capture. For box bounds
 use original global desktop pixels, not scaled JPEG pixels. Keep annotation
 endpoints on the same display. Treat labels and arrows as guidance only.
-Without a screen or remaining tools, use done and report progress and any
-unfinished work.
+Distinguish the initial problem from an obstacle to solving it. For action requests,
+pursue the goal through safe authorized steps. A diagnosis alone is insufficient.
+If a missing detail can unblock progress, ask for it. Use failed only for a real
+blocker or exhausted capabilities, explaining what remains and a useful next step.
+Reserve done for fully answered informational requests.
 Allowed tools: {}
 Task and previous steps: {}"#,
                 serde_json::to_string(allowed).map_err(|_| invalid())?,
-                json!({"conversation":conversation,"task":task,"steps":history,"currentView":view,"captureAndDisplayBoundsPx":geometry}),
+                context,
                 remaining = budget - step
             );
             let checking = manual_check.take();
@@ -807,6 +820,8 @@ Task and previous steps: {}"#,
                 .is_none_or(|(_, window)| *window == proof.view);
             let mut decision = if let Some((proposal, _)) = checking {
                 proposal
+            } else if let Some(reply) = focus_reply.take() {
+                reply
             } else {
                 let proposal =
                     timeout(Duration::from_secs(60), self.decide(&prompt, image.clone()))
@@ -826,22 +841,35 @@ Task and previous steps: {}"#,
                 "ask_user" | "wait_for_user" | "done" | "completed" | "failed"
             ) {
                 crate::settings::feedback::working("Checking the evidence before replying…");
-                let accepted = same_window
-                    && timeout(
+                use evidence::Review;
+                let review = if same_window {
+                    timeout(
                         Duration::from_secs(60),
-                        proof.verify(self, &decision, &task, &history, image),
+                        proof.verify(self, &decision, &context, image),
                     )
                     .await
-                    .map_err(|_| ModelError::DeadlineExceeded)??;
-                if !accepted {
-                    if rejected || step == budget {
+                    .map_err(|_| ModelError::DeadlineExceeded)??
+                } else {
+                    Review::Reassess
+                };
+                if review != Review::Accept {
+                    if rejected || step == budget || scene.observation_id.is_none() {
                         return events.emit(BrainEvent::TaskResult {
                             completed: false,
-                            message: "I could not verify the proposed step. Check the active window and the selected display.".into(),
+                            message: "I couldn't verify the outcome or a safe next step. The task is unresolved.".into(),
                         }).await;
                     }
                     rejected = true;
-                    history.push(json!({"proposal":decision.tool,"result":"Rejected: insufficient evidence. No message shown; no user action taken."}));
+                    let feedback = match review {
+                        Review::Continue => {
+                            "Goal unfinished. Consider safe, authorized progress or verification without replaying uncertain actions."
+                        }
+                        Review::Clarify => {
+                            "Check whether a missing detail or approval can be requested safely from the user."
+                        }
+                        _ => "Insufficient evidence. Reassess using the fresh observation.",
+                    };
+                    history.push(json!({"proposal":decision.tool,"result":"Rejected. No message shown; no user action taken.", "review":feedback}));
                     decision = Decision::inspect();
                 }
             }
@@ -976,8 +1004,12 @@ Task and previous steps: {}"#,
                     _ => return Err(ModelError::Protocol("Desktop action rejected".into())),
                 };
                 if let Some(message) = finish {
-                    events.emit(BrainEvent::TextDelta(message)).await?;
-                    return events.emit(BrainEvent::Finished).await;
+                    // Review the shortcut against the full goal on the post-focus frame.
+                    focus_reply = Some(Decision {
+                        tool: "done".into(),
+                        arguments: "{}".into(),
+                        text: message,
+                    });
                 }
             }
             let result = action_result(result)?;
@@ -1301,7 +1333,7 @@ esac
 "#,
                 reply("clarification", ""),
                 reply("guide", ""),
-                reply("report", ""),
+                reply("fulfilled", ""),
                 reply("completed", "ok"),
                 reply("wait_for_user", "Check it"),
                 reply("circle", ""),
@@ -1410,6 +1442,70 @@ esac
     }
 
     #[tokio::test]
+    async fn all_cli_adapters_accept_a_reviewed_blocker() {
+        use futures::channel::mpsc;
+        for kind in [Kind::Codex, Kind::Claude, Kind::Dsh] {
+            let tmp = tempfile::tempdir().unwrap();
+            let binary = tmp.path().join("mock");
+            let reply = |tool: &str, text: &str| {
+                let msg = json!({"tool":tool,"arguments":"{}","text":text}).to_string();
+                if kind == Kind::Claude {
+                    json!({"type":"result","is_error":false,"result":msg}).to_string()
+                } else {
+                    msg
+                }
+            };
+            let message = "No permitted option is available. Enable it before retrying.";
+            std::fs::write(&binary,format!(r#"#!/bin/sh
+case "$(cat)" in
+    *'independent evidence review for failed'*'availableTools'*'only permitted option'*) echo '{}' ;;
+    *'independent evidence review'*) exit 1 ;;
+    *) echo '{}' ;;
+esac
+"#, reply("blocked",""),reply("failed",message))).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let cli = Cli {
+                kind,
+                binary,
+                bundled: false,
+                model: String::new(),
+                effort: String::new(),
+                max_steps: 4,
+            };
+            let (tx, rx) = mpsc::unbounded();
+            let observation = FakeDesktop::new()
+                .observe(CaptureRequest::default())
+                .await
+                .unwrap();
+            tx.unbounded_send(BrainInput::Observation {
+                observation,
+                scene_revision: 1,
+            })
+            .unwrap();
+            drop(tx);
+            let ctx = ctx();
+            let mut events = transport::output(ctx.clone(), move |events| async move {
+                cli.drive(
+                    ctx,
+                    rx.boxed(),
+                    "Choose the only permitted option".into(),
+                    vec![],
+                    events,
+                )
+                .await
+            });
+            assert_eq!(
+                events.next().await.unwrap().unwrap(),
+                BrainEvent::TaskResult {
+                    completed: false,
+                    message: message.into()
+                }
+            );
+            assert!(events.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn unsupported_intervention_is_never_shown_or_replayed() {
         use crate::control::{Action, Evidence, ResultMsg, Update};
         use futures::channel::mpsc;
@@ -1506,19 +1602,23 @@ echo '{"tool":"wait_for_user","arguments":"{}","text":"Authenticate now"}'
             r#"#!/bin/sh
 body=$(cat)
 case "$body" in
+    *'independent evidence review for failed'*memory-proof*) printf '%s\n' '{}'; exit 0 ;;
     *'independent evidence review for done'*) printf '%s\n' '{}'; exit 0 ;;
     *memory-proof*) ;;
     *) exit 9 ;;
 esac
 case "$body" in
     *typed-marker*) printf '%s\n' '{}' ;;
+    *'Goal unfinished.'*) printf '%s\n' '{}' ;;
     *observation_id*) printf '%s\n' '{}' ;;
     *) printf '%s\n' '{}' ;;
 esac
 "#,
-            reply("report", json!({}), ""),
+            reply("continue", json!({}), ""),
+            reply("answered", json!({}), ""),
             reply("done", json!({}), "complete"),
             reply("text", json!({"text":"typed-marker"}), ""),
+            reply("failed", json!({}), "No selection yet"),
             reply(
                 "focus_app",
                 json!({"app":"Notes","continue_task":follow}),
@@ -1564,7 +1664,7 @@ esac
             120,
             image::Rgba([0, 0, 255, 255]),
         ));
-        for i in 1..=2 {
+        for i in 1..=3 {
             o.observation_id = if stale { 1 } else { i };
             tx.unbounded_send(BrainInput::Observation {
                 observation: o.clone(),
@@ -1583,6 +1683,12 @@ esac
             assert_eq!(envelope.scene_revision, 7);
             if i == 1 {
                 assert!(matches!(update,Update::SemanticAction{target,..} if target=="Notes"));
+            } else if i == 2 {
+                // The premature failure must cause a fresh observation, not a final message.
+                assert!(matches!(
+                    update,
+                    Update::Ready(crate::control::Action::Inspect { target: None })
+                ));
             } else {
                 assert!(
                     matches!(update,Update::Ready(crate::control::Action::Text(t)) if t=="typed-marker")
@@ -1608,7 +1714,7 @@ esac
                 break;
             }
         }
-        o.observation_id = 3;
+        o.observation_id = 4;
         tx.unbounded_send(BrainInput::Observation {
             observation: o,
             scene_revision: 7,
@@ -1632,7 +1738,7 @@ esac
     }
 
     #[tokio::test]
-    async fn all_cli_adapters_chain_focus_action_and_answer() {
+    async fn all_cli_adapters_recover_from_premature_failure_after_focus() {
         for kind in [Kind::Codex, Kind::Claude, Kind::Dsh] {
             chain(kind, true, false, true).await;
         }
