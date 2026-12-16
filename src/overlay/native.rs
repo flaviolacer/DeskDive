@@ -425,6 +425,19 @@ impl<S: Surfaces> Hud<S> {
             self.emit(OverlayEvent::CancelClicked(prompt.review_id))?;
         }
         for input in inputs {
+            #[cfg(target_os = "macos")]
+            let input = match input {
+                UiInput::Click(x, y)
+                    if self
+                        .layout
+                        .as_ref()
+                        .and_then(|l| l.submit)
+                        .is_some_and(|r| r.contains(x, y)) =>
+                {
+                    UiInput::Enter
+                }
+                other => other,
+            };
             match input {
                 UiInput::Redraw => {
                     let scene = self.scene.clone().unwrap();

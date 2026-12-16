@@ -561,7 +561,11 @@ impl Renderer {
             );
         }
         #[cfg(target_os = "macos")]
-        if let Some(r) = layout.stop.or(layout.pause).or(layout.resume)
+        if let Some(r) = layout
+            .stop
+            .or(layout.pause)
+            .or(layout.resume)
+            .or(layout.submit)
             && let Some(bg) = rounded(r, 12.)
         {
             let x = r.x as f32;
@@ -581,14 +585,21 @@ impl Renderer {
                         fill(&mut p, &path, WHITE);
                     }
                 }
-            } else if layout.resume == Some(r) {
-                fill(&mut p, &bg, Color::rgb(24, 136, 87));
+            } else if layout.resume == Some(r) || layout.submit == Some(r) {
+                let enabled = layout.resume.is_some()
+                    || (*state == PillState::Editing && !command.trim().is_empty());
+                let (background, icon) = if enabled {
+                    (Color::rgb(24, 136, 87), WHITE)
+                } else {
+                    (Color::rgb(39, 42, 48), Color::rgb(112, 116, 124))
+                };
+                fill(&mut p, &bg, background);
                 let mut play = PathBuilder::new();
                 play.move_to(x + 13., y + 9.);
                 play.line_to(x + 27., y + 18.);
                 play.line_to(x + 13., y + 27.);
                 play.close();
-                fill(&mut p, &play.finish().unwrap(), WHITE);
+                fill(&mut p, &play.finish().unwrap(), icon);
             } else {
                 fill(&mut p, &bg, Color::rgb(200, 30, 30));
                 if let Some(square) = rounded(inset(r, 11, 11), 2.5) {

@@ -302,3 +302,31 @@ fn paste_and_cut_require_explicit_submit_and_successful_copy() {
     hud.poll().unwrap();
     assert!(hud.command.is_empty());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn play_ignores_blank_input_and_submits_once_like_enter() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    let editing = scene(PillState::Editing);
+    hud.present(editing.clone()).unwrap();
+    let layout = PillLayout::with_settings(&editing, SCREEN, true);
+    let play = layout.submit;
+    hud.layout = Some(layout);
+    hud.windows.inputs = vec![click(play), UiInput::Text(" ".into()), click(play)];
+    hud.poll().unwrap();
+    assert!(hud.windows.editing && events.next().now_or_never().is_none());
+    hud.windows.inputs = vec![
+        UiInput::Backspace,
+        UiInput::Text("Teste".into()),
+        click(play),
+        click(play),
+        UiInput::Enter,
+    ];
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::SubmitCommand("Teste".into())
+    );
+    assert!(!hud.windows.editing && events.next().now_or_never().is_none());
+}

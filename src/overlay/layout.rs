@@ -39,6 +39,8 @@ pub struct PillLayout {
     pub(super) feedback: Option<crate::settings::feedback::Feedback>,
     #[cfg(target_os = "macos")]
     pub pause: Option<Rect>,
+    #[cfg(target_os = "macos")]
+    pub(super) submit: Option<Rect>,
     pub stop: Option<Rect>,
     pub resume: Option<Rect>,
     pub confirm: Option<Rect>,
@@ -77,7 +79,7 @@ impl PillLayout {
         self
     }
 
-    fn with_settings(scene: &Scene, workspace: Rect, enabled: bool) -> Self {
+    pub(super) fn with_settings(scene: &Scene, workspace: Rect, enabled: bool) -> Self {
         let paused = scene.pill == PillState::Paused;
         let review = matches!(scene.pill, PillState::Reviewing(_));
         let stopped = scene.pill == PillState::Terminated;
@@ -136,6 +138,14 @@ impl PillLayout {
             .then(|| control(if cfg!(target_os = "macos") { 36 } else { 76 }));
         #[cfg(target_os = "macos")]
         let pause = pausable.then(|| control(36));
+        // The native editor handles Play like Enter, never as a session stop.
+        #[cfg(target_os = "macos")]
+        let (stop, submit) =
+            if enabled && matches!(scene.pill, PillState::Ready | PillState::Editing) {
+                (None, stop)
+            } else {
+                (stop, None)
+            };
         let cancel = review.then(|| control(74));
         let confirm = review.then(|| control(88));
         let resume = paused.then(|| control(if cfg!(target_os = "macos") { 36 } else { 84 }));
@@ -199,6 +209,8 @@ impl PillLayout {
             editor,
             #[cfg(target_os = "macos")]
             pause,
+            #[cfg(target_os = "macos")]
+            submit,
             stop,
             resume,
             confirm,
@@ -291,18 +303,20 @@ mod settings_tests {
         }
     }
     #[test]
-    fn gear_preserves_editor_stop_and_resume() {
+    fn idle_control_is_inert_and_active_controls_keep_the_same_position() {
         for state in [
             PillState::Ready,
             PillState::Editing,
             PillState::Running,
+            PillState::Listening,
             PillState::Paused,
         ] {
             for width in [350, 459, 460, 600, 1920] {
                 let layout = layout(state.clone(), width);
                 let gear = layout.settings.unwrap();
                 let editor = layout.editor.unwrap();
-                let controls = [layout.stop, layout.pause, layout.resume];
+                let controls = [layout.submit, layout.pause, layout.resume];
+                assert!(layout.stop.is_none());
                 assert_eq!(controls.iter().flatten().count(), 1);
                 let button = controls.into_iter().flatten().next().unwrap();
                 assert_eq!(button.width, 36);
@@ -312,23 +326,21 @@ mod settings_tests {
                 for (r, event) in [
                     (layout.history.unwrap(), OverlayEvent::HistoryClicked),
                     (gear, OverlayEvent::SettingsClicked),
-                    match state {
-                        PillState::Running => (layout.pause.unwrap(), OverlayEvent::PauseClicked),
-                        PillState::Paused => (layout.resume.unwrap(), OverlayEvent::ResumeClicked),
-                        _ => (layout.stop.unwrap(), OverlayEvent::StopClicked),
-                    },
                 ] {
                     assert_eq!(
                         layout.hit_test(&state, r.x + 18, r.y + 18, Instant::now()),
                         Some(event)
                     );
                 }
-                if let Some(r) = layout.resume {
-                    assert_eq!(
-                        layout.hit_test(&state, r.x + 10, r.y + 10, Instant::now()),
-                        Some(OverlayEvent::ResumeClicked)
-                    );
-                }
+                let expected = match state {
+                    PillState::Running | PillState::Listening => Some(OverlayEvent::PauseClicked),
+                    PillState::Paused => Some(OverlayEvent::ResumeClicked),
+                    _ => None,
+                };
+                assert_eq!(
+                    layout.hit_test(&state, button.x + 18, button.y + 18, Instant::now()),
+                    expected
+                );
             }
         }
     }
