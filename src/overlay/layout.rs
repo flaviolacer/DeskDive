@@ -378,6 +378,43 @@ mod settings_tests {
     }
 
     #[test]
+    fn feedback_pixels_are_centered_below_the_editor() {
+        use crate::settings::feedback::{Feedback, Stage};
+        let mut renderer = super::super::render::Renderer::new();
+        for (stage, text) in [
+            (Stage::Working, "Checking the screen".to_owned()),
+            (Stage::Question, "Qual é o título da reunião?".to_owned()),
+            (Stage::Reply, "Alinhamento do projeto. ".repeat(5)),
+            (Stage::Failed, "Verifique a janela selecionada. ".repeat(7)),
+        ] {
+            let layout = layout(PillState::Ready, 600).with_feedback(Feedback {
+                stage,
+                text,
+                since: std::time::Instant::now(),
+            });
+            let image = renderer.pill(&PillState::Ready, &layout, "").unwrap();
+            let editor = layout.editor.unwrap();
+            let top = editor.y as u32 + editor.height;
+            let center = (top + image.height()) / 2;
+            let check = |start, end| {
+                let rows: Vec<_> = (top..image.height())
+                    .filter(|&y| (start..end).any(|x| image.pixel(x, y).unwrap().green() > 110))
+                    .collect();
+                let middle = (rows[0] + rows.last().unwrap()) / 2;
+                assert!(
+                    middle.abs_diff(center) <= 2,
+                    "{stage:?} center {middle}, expected {center}"
+                );
+            };
+            check(20, 86);
+            check(90, if stage == Stage::Working { 520 } else { 582 });
+            if stage == Stage::Working {
+                check(524, 580);
+            }
+        }
+    }
+
+    #[test]
     fn gear_is_absent_during_confirmation_and_after_stop() {
         let review = layout(
             PillState::Reviewing(ReviewPrompt {

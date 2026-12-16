@@ -173,6 +173,17 @@ impl Renderer {
             Some(align),
         );
         buffer.shape_until_scroll(&mut self.fonts, false);
+        // The bar reserves space before shaping. Center the lines that actually
+        // wrapped, including short answers that use only one of several rows.
+        let vertical_offset = if reply {
+            let used = buffer
+                .layout_runs()
+                .last()
+                .map_or(0., |r| r.line_top + r.line_height);
+            ((b.height as f32 - used).max(0.) / 2.).round() as i32
+        } else {
+            0
+        };
         let width = buffer
             .layout_runs()
             .next()
@@ -222,6 +233,7 @@ impl Renderer {
         let (pw, ph) = (pixels.width() as i32, pixels.height() as i32);
         let dst = pixels.data_mut();
         buffer.draw(&mut self.fonts, &mut self.cache, color, |x, y, w, h, c| {
+            let y = y + vertical_offset;
             for py in y..y + h as i32 {
                 for px in x - offset..x - offset + w as i32 {
                     let (dx, dy) = (b.x + px, b.y + py);
@@ -529,10 +541,15 @@ impl Renderer {
             };
             let reply = info.stage.multiline();
             let height = info.height(b.width);
-            let y = b.height as i32 - height as i32;
+            // Share a center line between the editor's lower edge and the
+            // bottom of the panel for the label, message and elapsed time.
+            let top = layout
+                .editor
+                .map_or((b.height - height) as i32, |r| r.y + r.height as i32);
+            let center = (top + b.height as i32) / 2;
             let row = Rect {
                 x: 20,
-                y,
+                y: center - 9,
                 width: 66,
                 height: 18,
             };
@@ -561,13 +578,14 @@ impl Renderer {
             } else {
                 0
             };
+            let message_height = if reply { height - 10 } else { 18 };
             self.text(
                 &mut p,
                 Rect {
                     x: 90,
-                    y,
+                    y: center - message_height as i32 / 2,
                     width: b.width.saturating_sub(108 + elapsed),
-                    height: if reply { height - 10 } else { 18 },
+                    height: message_height,
                 },
                 &info.text,
                 INK,
