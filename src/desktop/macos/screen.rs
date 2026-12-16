@@ -1,6 +1,7 @@
 //! Quartz places screens in points. The model, frame and HUD use backing pixels.
 use super::objc::{Id, Pool, class, msg};
 use super::*;
+use core_graphics::image::CGImage;
 use core_graphics::{
     base::{kCGBitmapByteOrder32Big, kCGImageAlphaPremultipliedLast},
     color_space::CGColorSpace,
@@ -8,6 +9,7 @@ use core_graphics::{
     display::{CFArray, CGDisplay, CGSize},
     window,
 };
+use foreign_types::ForeignType;
 use std::ffi::{CStr, c_char, c_void};
 
 #[derive(Clone, Copy)]
@@ -122,9 +124,48 @@ pub(crate) fn screens() -> Result<Vec<Screen>, DesktopError> {
     Ok(screens)
 }
 
+unsafe extern "C" {
+    fn dd_has_screenshots() -> bool;
+    fn dd_screenshot(
+        id: u32,
+        width: u32,
+        height: u32,
+        canvas: u32,
+        pill: u32,
+        status: *mut i64,
+    ) -> *mut core_graphics::sys::CGImage;
+}
+
+fn screenshot(screen: &Screen, hud: Option<Hud>) -> Result<CGImage, DesktopError> {
+    let [canvas, pill] = hud.map(|h| h.ids).unwrap_or_default();
+    let mut status = 0;
+    // The bridge returns a retained image and never stores the status pointer.
+    let raw = unsafe {
+        dd_screenshot(
+            screen.id,
+            screen.pixels.width,
+            screen.pixels.height,
+            canvas,
+            pill,
+            &mut status,
+        )
+    };
+    if raw.is_null() {
+        return Err(DesktopError::Backend(format!(
+            "ScreenCaptureKit display {} (error {status})",
+            screen.id
+        )));
+    }
+    Ok(unsafe { CGImage::from_ptr(raw) })
+}
+
 pub(crate) fn capture_capabilities() -> (bool, bool) {
     if !ScreenCaptureAccess.preflight() {
         return (false, false);
+    }
+    // Do not synchronously capture on the AppKit thread during HUD setup.
+    if unsafe { dd_has_screenshots() } {
+        return (true, true);
     }
     let sample = CGRect::new(&CGPoint::default(), &CGSize::new(1., 1.));
     let direct = CGDisplay::main().image_for_rect(sample).is_some();
@@ -158,7 +199,8 @@ pub(super) fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, Des
         kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast,
     );
     let hud = *HUD.lock().unwrap();
-    let windows = if let Some(hud) = hud {
+    let modern = unsafe { dd_has_screenshots() };
+    let windows = if let Some(hud) = hud.filter(|_| !modern) {
         // Window IDs are stored as pointer-sized values, not CFNumbers.
         let mut ids = window::create_window_list(window::kCGWindowListOptionOnScreenOnly, 0)
             .ok_or_else(|| DesktopError::Backend("CGWindowListCreate".into()))?
@@ -173,7 +215,9 @@ pub(super) fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, Des
         if !bounds.contains(b.x, b.y) {
             continue;
         }
-        let image = if let Some(windows) = &windows {
+        let image = if modern {
+            Some(screenshot(s, hud)?)
+        } else if let Some(windows) = &windows {
             window::create_image_from_array(
                 s.points,
                 windows.to_untyped(),
@@ -268,6 +312,32 @@ pub(super) fn active_window(screens: &[Screen]) -> Option<WindowInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Opt in on a Mac with two active displays and screen recording permission.
+    // No pixels leave this process.
+    #[test]
+    #[ignore = "requires macOS 14+, screen recording permission and two displays"]
+    fn screen_capture_kit_multiple_displays() {
+        assert!(unsafe { dd_has_screenshots() });
+        let displays = screens().unwrap();
+        assert!(displays.len() >= 2);
+        let mapper =
+            crate::desktop::CoordinateMapper::new(displays.iter().map(Screen::info).collect())
+                .unwrap();
+        let desktop = mapper.bounds(None).unwrap();
+        let combined = capture(&displays, desktop).unwrap();
+        assert_eq!(combined.dimensions(), (desktop.width, desktop.height));
+        for display in &displays {
+            let b = display.pixels;
+            let single = capture(&displays, b).unwrap();
+            assert_eq!(single.dimensions(), (b.width, b.height));
+            let offset = (b.x.abs_diff(desktop.x), b.y.abs_diff(desktop.y));
+            // A transparent region means this screen was skipped in composition.
+            for (frame, (x, y)) in [(&single, (0, 0)), (&combined, offset)] {
+                assert_ne!(frame.get_pixel(x + b.width / 2, y + b.height / 2)[3], 0);
+            }
+        }
+    }
 
     #[test]
     fn backing_pixel_edges_survive_mixed_scales_and_negative_origins() {
