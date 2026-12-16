@@ -400,6 +400,29 @@ fn parse(kind: Kind, raw: &str) -> Result<Decision> {
 }
 
 impl Decision {
+    fn focus_target(&self, task: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Focus {
+            app: String,
+        }
+        let Focus { app } = serde_json::from_str(&self.arguments).map_err(|_| invalid())?;
+        let name = app.trim().to_lowercase();
+        let text = task.to_lowercase();
+        if name.is_empty()
+            || name.len() > 128
+            || app.contains(['/', '\\'])
+            || app.chars().any(char::is_control)
+            || !text.match_indices(&name).any(|(i, _)| {
+                !text[..i].ends_with(char::is_alphanumeric)
+                    && !text[i + name.len()..].starts_with(char::is_alphanumeric)
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(app.trim().to_string())
+    }
+
     fn update(&self) -> Result<Option<crate::control::Update>> {
         let args: Value = serde_json::from_str(&self.arguments).map_err(|_| invalid())?;
         if self.tool == "done" {
@@ -457,7 +480,7 @@ impl Brain for Cli {
             }
             let mut history = Vec::new();
             let mut seq = 0;
-            let actions: Vec<_> = tools::declarations_with_targets(false)
+            let mut actions: Vec<_> = tools::declarations_with_targets(false)
                 .into_iter()
                 .filter(|v| {
                     matches!(
@@ -476,6 +499,11 @@ impl Brain for Cli {
                     )
                 })
                 .collect();
+            actions.push(json!({
+                "name":"focus_app",
+                "description":"Bring an already running macOS app named by the user to the foreground. Works even if its window is hidden. Ends this task.",
+                "parameters":{"type":"object","properties":{"app":{"type":"string"}},"required":["app"],"additionalProperties":false}
+            }));
             for _ in 0..8 {
                 let mut scene = tools::Scene::default();
                 let image = match input.next().now_or_never() {
@@ -491,12 +519,22 @@ impl Brain for Cli {
                     _ => None,
                 };
                 let prompt = format!(
-                    "{FORMAT}\nIf needed, propose ONE action by tool name with text empty. Only act on the user's explicit request. Use point targets normalized to [0,1] from the top left. If you cannot identify the target, use done and explain why. Never guess a location. If no screen is provided, answer only. Allowed tools: {}\nTask and previous steps: {}",
+                    "{FORMAT}\nIf needed, propose ONE action by tool name with text empty. Only act on the user's explicit request. For requests to focus, select or switch to a named app, use focus_app even when the app is not visible. Selecting Terminal is not running a shell command. Copy the app name from the user request. Use point targets normalized to [0,1] from the top left. If you cannot identify the target, use done and explain why. Never guess a location. If no screen is provided, answer only. Allowed tools: {}\nTask and previous steps: {}",
                     Value::Array(actions.clone()),
                     json!({"task":task,"steps":history})
                 );
                 let decision = cli.decide(&prompt, image).await?;
-                let Some(update) = decision.update()? else {
+                let focus = decision.tool == "focus_app";
+                let proposed = if focus {
+                    Some(crate::control::Update::SemanticAction {
+                        intent: "focus_app".into(),
+                        target: decision.focus_target(&task)?,
+                        expected_effect: "App in foreground".into(),
+                    })
+                } else {
+                    decision.update()?
+                };
+                let Some(update) = proposed else {
                     events.emit(BrainEvent::TextDelta(decision.text)).await?;
                     return events.emit(BrainEvent::Finished).await;
                 };
@@ -512,6 +550,30 @@ impl Brain for Cli {
                 };
                 if command_id != id {
                     return Err(invalid());
+                }
+                // Finish locally. Never send the newly focused app's contents
+                // to the model to confirm a simple switch.
+                if focus {
+                    use crate::{
+                        control::{Evidence, ResultMsg},
+                        models::Verdict,
+                    };
+                    let app = decision.focus_target(&task)?;
+                    let message = match result {
+                        ResultMsg::Verified(Evidence {
+                            verdict: Verdict::Confirmed { .. },
+                            ..
+                        }) => format!("✓ {app}"),
+                        ResultMsg::Failed(ref reason) if reason == "App focus unconfirmed" => {
+                            format!("Cannot focus {app}")
+                        }
+                        other => {
+                            action_result(other)?;
+                            return Err(invalid());
+                        }
+                    };
+                    events.emit(BrainEvent::TextDelta(message)).await?;
+                    return events.emit(BrainEvent::Finished).await;
                 }
                 let result = action_result(result)?;
                 history.push(
@@ -578,6 +640,30 @@ mod tests {
             generation_id: 3,
             deadline: Instant::now() + Duration::from_secs(55),
             cancellation_token: CancellationToken::new(),
+        }
+    }
+    #[test]
+    fn focus_requires_a_whole_app_name_in_the_request() {
+        let mut decision = Decision {
+            tool: "focus_app".into(),
+            arguments: json!({"app":"Terminal"}).to_string(),
+            text: String::new(),
+        };
+        assert_eq!(
+            decision
+                .focus_target("Foque e escolha o terminal.")
+                .unwrap(),
+            "Terminal"
+        );
+        assert!(decision.focus_target("Foque o TerminalX").is_err());
+        assert!(decision.focus_target("Foque o Finder").is_err());
+        for args in [
+            json!({"app":"Terminal","command":"test"}),
+            json!({"app":"/tmp/Terminal"}),
+            json!({"app":""}),
+        ] {
+            decision.arguments = args.to_string();
+            assert!(decision.focus_target("Foque /tmp/Terminal").is_err());
         }
     }
     #[test]

@@ -155,6 +155,24 @@ impl Work {
                         };
                         self.apply(id, primitive).await?
                     }
+                    #[cfg(target_os = "macos")]
+                    "focus_app" => {
+                        let focused = self.wait(native::focus_app(&target)).await?;
+                        if !focused {
+                            return Ok(ResultMsg::Failed("App focus unconfirmed".into()));
+                        }
+                        let after = match self.after().await {
+                            Ok(frame) => frame,
+                            Err(failure) => return Ok(failure),
+                        };
+                        return Ok(ResultMsg::Verified(Evidence {
+                            observation_id: after.observation_id,
+                            verdict: Verdict::Confirmed {
+                                reason: "App in foreground".into(),
+                            },
+                            elapsed: started_at.elapsed(),
+                        }));
+                    }
                     "focus_window" if native::focused(&before, &target) => {
                         return Ok(ResultMsg::Verified(Evidence {
                             observation_id: id,

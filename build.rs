@@ -2,6 +2,8 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let file = "src/desktop/macos/screenshot.m";
         println!("cargo:rerun-if-changed={file}");
+        let focus = "src/desktop/macos/focus.m";
+        println!("cargo:rerun-if-changed={focus}");
         let panel = "src/overlay/macos/settings.m";
         println!("cargo:rerun-if-changed={panel}");
         println!("cargo:rustc-link-lib=framework=Security");
@@ -17,6 +19,7 @@ fn main() {
             build.env(TARGET, "11.0");
         }
         build
+            .file(focus)
             .file(ocr)
             .file(panel)
             .file(file)

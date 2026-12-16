@@ -19,6 +19,29 @@ pub(super) fn focused(observation: &Observation, target: &str) -> bool {
     })
 }
 
+#[cfg(target_os = "macos")]
+pub(super) async fn focus_app(target: &str) -> Result<bool, ControlError> {
+    unsafe extern "C" {
+        fn dd_focus_running_app(name: *const std::ffi::c_char) -> i32;
+        fn dd_foreground_pid() -> i32;
+    }
+    let name = std::ffi::CString::new(target)
+        .map_err(|_| ControlError::InvalidRequest("Invalid application name".into()))?;
+    // The bridge borrows the name only for this call. Wait asynchronously
+    // for the exact PID, since a Terminal window title may just be "zsh".
+    let pid = unsafe { dd_focus_running_app(name.as_ptr()) };
+    if pid <= 0 {
+        return Ok(false);
+    }
+    for _ in 0..30 {
+        if unsafe { dd_foreground_pid() } == pid {
+            return Ok(true);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(false)
+}
+
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {
     let mut command = launcher(intent, target)?;
     let status = command
