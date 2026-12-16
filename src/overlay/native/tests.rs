@@ -87,6 +87,7 @@ fn narrow_pill_preserves_status_and_review_controls() {
         (PillState::Paused, STATUS_PAUSED),
         (
             PillState::Reviewing(ReviewPrompt {
+                auto_approve: false,
                 review_id: 1,
                 summary: String::new(),
                 deadline: Instant::now(),
@@ -329,4 +330,40 @@ fn play_ignores_blank_input_and_submits_once_like_enter() {
         OverlayEvent::SubmitCommand("Teste".into())
     );
     assert!(!hud.windows.editing && events.next().now_or_never().is_none());
+}
+
+#[test]
+fn timed_submission_emits_once_and_cancel_takes_precedence() {
+    for cancel in [false, true] {
+        let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+        let mut events = hud.events.stream();
+        let state = PillState::Reviewing(ReviewPrompt {
+            review_id: 42,
+            summary: "Submit".into(),
+            auto_approve: true,
+            deadline: Instant::now(),
+        });
+        assert_eq!(
+            state.countdown(Instant::now()).as_deref(),
+            Some("Approves in 0s")
+        );
+        hud.present(scene(state)).unwrap();
+        if cancel {
+            hud.windows
+                .inputs
+                .push(click(hud.layout.as_ref().unwrap().cancel));
+        }
+        hud.poll().unwrap();
+        hud.poll().unwrap();
+        let event = events.next().now_or_never().unwrap().unwrap().unwrap();
+        assert_eq!(
+            event,
+            if cancel {
+                OverlayEvent::CancelClicked(42)
+            } else {
+                OverlayEvent::ConfirmClicked(42)
+            }
+        );
+        assert!(events.next().now_or_never().is_none());
+    }
 }

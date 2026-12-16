@@ -124,6 +124,8 @@ pub enum PillState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewPrompt {
+    /// Only ordinary command-bar submissions may proceed after the countdown.
+    pub auto_approve: bool,
     pub review_id: u64,
     pub summary: String,
     pub deadline: Instant,

@@ -8,6 +8,18 @@ pub(super) struct Pending {
     tool_id: Option<String>,
 }
 
+impl Pending {
+    // The HUD requests approval at zero. Bound the extra time for a fresh
+    // capture and fail closed if the HUD stalls or never sends its event.
+    pub(super) fn expires(&self) -> Instant {
+        if self.prompt.auto_approve {
+            self.prompt.deadline + std::time::Duration::from_secs(3)
+        } else {
+            self.prompt.deadline
+        }
+    }
+}
+
 impl Owner {
     pub(super) fn propose(
         &mut self,
@@ -15,11 +27,13 @@ impl Owner {
         mut reply: Destination,
         review_id: u64,
         deadline: Instant,
+        auto_approve: bool,
     ) {
         self.status.state = Reviewing;
         self.status.review_id = Some(review_id);
         self.pending = Some(Pending {
             prompt: ReviewPrompt {
+                auto_approve,
                 review_id,
                 deadline,
                 summary: gate::summary(&update),
@@ -57,6 +71,7 @@ impl Owner {
             );
             return;
         }
+        let submission = self.pending.as_ref().is_some_and(|p| p.prompt.auto_approve);
         let mut work = self.work();
         let mut scene = self.scene();
         scene.pill = PillState::Running;
@@ -64,7 +79,7 @@ impl Owner {
             let result = async {
                 let before = work.last.clone().expect("review has a baseline");
                 let after = work.capture(work.capture_request.clone()).await?;
-                let gate = gate::recheck(&before, &after);
+                let gate = gate::recheck(&before, &after, submission);
                 if gate == Gate::Allow {
                     work.wait(work.overlay.present(scene)).await?;
                 }
@@ -84,10 +99,11 @@ impl Owner {
             .pending
             .take()
             .expect("recheck belongs to active review");
+        let expires = pending.expires();
         reply.command_id = pending.tool_id;
         self.status.review_id = None;
         let result = match result {
-            Ok(Gate::Allow) if Instant::now() < pending.prompt.deadline => {
+            Ok(Gate::Allow) if Instant::now() < expires => {
                 self.status.state = Running;
                 self.execute(pending.update, reply);
                 return;

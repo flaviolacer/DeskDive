@@ -20,7 +20,11 @@ impl PillState {
         };
         let remaining = prompt.deadline.saturating_duration_since(now);
         let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
-        Some(FMT_AUTO_CANCEL.replace("{}", &seconds.to_string()))
+        Some(if prompt.auto_approve {
+            format!("Approves in {seconds}s")
+        } else {
+            FMT_AUTO_CANCEL.replace("{}", &seconds.to_string())
+        })
     }
 }
 
@@ -249,7 +253,7 @@ impl PillLayout {
             return Some(SettingsClicked);
         }
         if let PillState::Reviewing(p) = state {
-            if hit(self.cancel) || (hit(self.confirm) && p.deadline <= now) {
+            if hit(self.cancel) || (hit(self.confirm) && !p.auto_approve && p.deadline <= now) {
                 return Some(CancelClicked(p.review_id));
             }
             if hit(self.confirm) {
@@ -418,6 +422,7 @@ mod settings_tests {
     fn gear_is_absent_during_confirmation_and_after_stop() {
         let review = layout(
             PillState::Reviewing(ReviewPrompt {
+                auto_approve: false,
                 review_id: 1,
                 summary: "Remove".into(),
                 deadline: Instant::now(),

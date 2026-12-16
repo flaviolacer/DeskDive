@@ -420,6 +420,7 @@ impl<S: Surfaces> Hud<S> {
         });
         let mut repaint = self.countdown != countdown;
         if let PillState::Reviewing(prompt) = &state
+            && !prompt.auto_approve
             && now >= prompt.deadline
         {
             self.emit(OverlayEvent::CancelClicked(prompt.review_id))?;
@@ -441,7 +442,11 @@ impl<S: Surfaces> Hud<S> {
             match input {
                 UiInput::Redraw => {
                     let scene = self.scene.clone().unwrap();
-                    self.present(scene)?;
+                    // A submit can synchronously resign focus before the owner
+                    // has replaced the Editing scene. Do not reopen that editor.
+                    if self.editing == (scene.pill == PillState::Editing) {
+                        self.present(scene)?;
+                    }
                 }
                 UiInput::Click(x, y) => {
                     if let Some(event) = self
@@ -528,6 +533,14 @@ impl<S: Surfaces> Hud<S> {
                 }
                 _ => {}
             }
+        }
+        // Process Cancel and Escape first. emit() deduplicates responses.
+        if let PillState::Reviewing(prompt) = &state
+            && prompt.auto_approve
+            && now >= prompt.deadline
+            && self.hidden == 0
+        {
+            self.emit(OverlayEvent::ConfirmClicked(prompt.review_id))?;
         }
         if repaint && let Some(layout) = &self.layout {
             #[cfg(target_os = "macos")]

@@ -360,6 +360,7 @@ fn center(r: Rect) -> (i32, i32) {
 
 fn review(id: u64, deadline: Instant) -> PillState {
     PillState::Reviewing(ReviewPrompt {
+        auto_approve: false,
         review_id: id,
         summary: STATUS_REVIEWING.into(),
         deadline,

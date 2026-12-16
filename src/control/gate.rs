@@ -215,27 +215,64 @@ pub(super) fn summary(update: &Update) -> String {
     detail.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-// The frozen observation has no element identity. Require the same focus,
-// display layout and image, allowing only small per-channel capture noise.
-// The human pointer can move independently of the target during confirmation.
-pub(super) fn recheck(before: &Observation, after: &Observation) -> Gate {
-    const MAX_CHANNEL_DRIFT: u8 = 8;
+// Submitting input targets the focused window. A clock or notification
+// outside that window is irrelevant. Keep the full-frame check for other
+// reviews and whenever a window spans screens or cannot be mapped exactly.
+pub(super) fn recheck(before: &Observation, after: &Observation, submission: bool) -> Gate {
+    let blocked = Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into());
     if before.bounds != after.bounds
         || before.monitors != after.monitors
         || before.active_window != after.active_window
         || before.frame.dimensions() != after.frame.dimensions()
-        || (before.frame != after.frame
-            && before
-                .frame
-                .as_raw()
-                .iter()
-                .zip(after.frame.as_raw())
-                .any(|(a, b)| a.abs_diff(*b) > MAX_CHANNEL_DRIFT))
+        || (submission && before.active_window.is_none())
     {
-        Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into())
-    } else {
-        Gate::Allow
+        return blocked;
     }
+    let region = if submission {
+        before
+            .active_window
+            .as_ref()
+            .and_then(|w| w.bounds)
+            .filter(|r| {
+                let Some(x) = r
+                    .width
+                    .checked_sub(1)
+                    .and_then(|d| r.x.checked_add_unsigned(d))
+                else {
+                    return false;
+                };
+                let Some(y) = r
+                    .height
+                    .checked_sub(1)
+                    .and_then(|d| r.y.checked_add_unsigned(d))
+                else {
+                    return false;
+                };
+                let covers = |b: crate::desktop::Rect| b.contains(r.x, r.y) && b.contains(x, y);
+                covers(before.bounds)
+                    && before.monitors.iter().any(|m| covers(m.bounds))
+                    && before.frame.dimensions() == (before.bounds.width, before.bounds.height)
+            })
+    } else {
+        None
+    };
+    let differs = |a: &[u8], b: &[u8]| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 8);
+    let changed = if let Some(r) = region {
+        let stride = before.bounds.width as usize * 4;
+        let x = r.x.abs_diff(before.bounds.x) as usize * 4;
+        let y = r.y.abs_diff(before.bounds.y) as usize;
+        (y..y + r.height as usize).any(|row| {
+            let start = row * stride + x;
+            let range = start..start + r.width as usize * 4;
+            differs(
+                &before.frame.as_raw()[range.clone()],
+                &after.frame.as_raw()[range],
+            )
+        })
+    } else {
+        before.frame != after.frame && differs(before.frame.as_raw(), after.frame.as_raw())
+    };
+    if changed { blocked } else { Gate::Allow }
 }
 
 #[cfg(test)]
@@ -256,6 +293,52 @@ mod tests {
         assert!(!submits_input(&Update::Ready(Action::Text("plain".into()))));
     }
 
+    #[test]
+    fn submission_checks_the_focused_window_and_rejects_changed_targets() {
+        use crate::desktop::{MonitorInfo, Rect, WindowInfo};
+        use std::sync::Arc;
+        let bounds = Rect {
+            x: -10,
+            y: 2,
+            width: 10,
+            height: 10,
+        };
+        let before = Observation {
+            observation_id: 1,
+            captured_at: Instant::now(),
+            bounds,
+            frame: Arc::new(image::RgbaImage::new(10, 10)),
+            pointer: None,
+            monitors: vec![MonitorInfo {
+                id: "1".into(),
+                bounds,
+                scale_factor: 1.,
+                primary: true,
+            }],
+            active_window: Some(WindowInfo {
+                id: "A".into(),
+                title: "form".into(),
+                app: Some("Demo".into()),
+                bounds: Some(Rect {
+                    x: -8,
+                    y: 4,
+                    width: 5,
+                    height: 5,
+                }),
+            }),
+        };
+        let mut after = before.clone();
+        Arc::make_mut(&mut after.frame).get_pixel_mut(0, 0)[0] = 255;
+        assert_eq!(recheck(&before, &after, true), Gate::Allow);
+        assert!(matches!(recheck(&before, &after, false), Gate::Block(_)));
+        Arc::make_mut(&mut after.frame).get_pixel_mut(6, 6)[0] = 255;
+        assert!(matches!(recheck(&before, &after, true), Gate::Block(_)));
+        let mut moved = before.clone();
+        moved.active_window.as_mut().unwrap().id = "B".into();
+        assert!(matches!(recheck(&before, &moved, true), Gate::Block(_)));
+        moved.active_window = None;
+        assert!(matches!(recheck(&moved, &moved, true), Gate::Block(_)));
+    }
     fn click(x: f64, y: f64, button: MouseButton, count: u8) -> Update {
         Update::Ready(Action::Click {
             target: Target::Point(NormPoint { x, y }),

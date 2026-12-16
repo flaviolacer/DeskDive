@@ -130,7 +130,7 @@ impl Owner {
             let deadline = self
                 .pending
                 .as_ref()
-                .map(|review| review.prompt.deadline)
+                .map(|review| review.expires())
                 .or_else(|| self.dialogue.as_ref().map(|brain| brain.deadline));
             let audio_sink = self
                 .dialogue
@@ -789,11 +789,13 @@ impl Owner {
             return;
         }
         #[cfg(target_os = "macos")]
-        let gate = if self.bar_turn
+        let auto_approve = self.bar_turn
             && reply.command_id.is_some()
             && gate == Gate::Allow
-            && gate::submits_input(&update)
-        {
+            && gate::submits_input(&update);
+        #[cfg(not(target_os = "macos"))]
+        let auto_approve = false;
+        let gate = if auto_approve {
             Gate::Review {
                 review_id: self.status.next_seq - 1,
                 deadline: Instant::now() + self.config.review_timeout,
@@ -806,7 +808,7 @@ impl Owner {
             review_id,
         } = gate
         {
-            self.propose(update, reply, review_id, deadline);
+            self.propose(update, reply, review_id, deadline, auto_approve);
             return;
         }
         self.execute(update, reply);
