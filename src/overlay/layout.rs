@@ -91,7 +91,8 @@ impl PillLayout {
         .min(workspace.width);
         // Keep the countdown and review summary on their own rows if the
         // controls would crowd them out. Paused has the longest status label.
-        let stacked = !stopped && (width < 460 || ((review || paused) && width < 600));
+        let stacked =
+            !stopped && (width < 460 || ((review || (paused && !enabled)) && width < 600));
         let height = match (review, stacked) {
             (true, true) => 120,
             (true, false) => 76,
@@ -168,7 +169,9 @@ impl PillLayout {
                 height: 36,
             })
         } else {
-            let label = if paused {
+            let label = if enabled {
+                84
+            } else if paused {
                 194
             } else if scene.pill == PillState::Editing {
                 148
@@ -270,6 +273,22 @@ mod settings_tests {
             bounds,
             true,
         )
+    }
+    #[test]
+    fn editor_stays_fixed_across_command_states() {
+        for width in [350, 459, 460, 512, 599, 600, 1920] {
+            let ready = layout(PillState::Ready, width);
+            for state in [
+                PillState::Editing,
+                PillState::Listening,
+                PillState::Running,
+                PillState::Paused,
+            ] {
+                let next = layout(state, width);
+                assert_eq!(next.bounds, ready.bounds);
+                assert_eq!(next.editor, ready.editor);
+            }
+        }
     }
     #[test]
     fn gear_preserves_editor_stop_and_resume() {

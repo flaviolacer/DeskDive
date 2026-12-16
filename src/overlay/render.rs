@@ -394,7 +394,13 @@ impl Renderer {
             self.text(
                 &mut p,
                 status,
-                state.status(),
+                match state {
+                    #[cfg(target_os = "macos")]
+                    PillState::Editing if layout.settings.is_some() => "Editing",
+                    #[cfg(target_os = "macos")]
+                    PillState::Paused if layout.settings.is_some() => "Paused",
+                    _ => state.status(),
+                },
                 INK,
                 (14.0, Weight::SEMIBOLD, Align::Left),
                 TextMode::Label,

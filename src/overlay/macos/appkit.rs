@@ -221,7 +221,7 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
 
 // NSBitmapImageRep's default layout is premultiplied RGBA, as in tiny-skia.
 // AppKit retains the image. No view borrows bytes from the renderer.
-fn image_view(bitmap: &Pixmap, crop: Rect, frame: CGRect) -> Result<Id, OverlayError> {
+fn bitmap_image(bitmap: &Pixmap, crop: Rect, frame: CGRect) -> Result<Id, OverlayError> {
     let row = crop.width as usize * 4;
     let stride = bitmap.width() as usize * 4;
     if crop.x < 0
@@ -249,12 +249,17 @@ fn image_view(bitmap: &Pixmap, crop: Rect, frame: CGRect) -> Result<Id, OverlayE
             msg!(msg!(class(c"NSImage"), c"alloc", Id), c"initWithSize:", Id, CGSize => frame.size);
         msg!(image, c"autorelease", Id);
         msg!(image, c"addRepresentation:", (), Id => rep);
+        Ok(image)
+    }
+}
+
+fn new_image_view(frame: CGRect) -> Id {
+    unsafe {
         let view =
             msg!(msg!(class(c"NSImageView"), c"alloc", Id), c"initWithFrame:", Id, CGRect => frame);
         msg!(view, c"autorelease", Id);
         msg!(view, c"setImageScaling:", (), usize => 1); // NSImageScaleAxesIndependently
-        msg!(view, c"setImage:", (), Id => image);
-        Ok(view)
+        view
     }
 }
 
@@ -328,7 +333,9 @@ impl Windows {
                     let mut local = flip(s.points);
                     local.origin.x -= frame.origin.x;
                     local.origin.y -= frame.origin.y;
-                    let view = image_view(canvas, crop, local)?;
+                    let image = bitmap_image(canvas, crop, local)?;
+                    let view = new_image_view(local);
+                    msg!(view, c"setImage:", (), Id => image);
                     msg!(content, c"addSubview:", (), Id => view);
                 }
                 self.canvas.place(frame, content);
@@ -343,9 +350,30 @@ impl Windows {
         if self.drag.as_ref().is_some_and(|drag| drag.moved) {
             frame.origin = flip(self.bounds).origin;
         }
-        self.bounds = flip(frame);
-        let view = image_view(pill, Rect { x: 0, y: 0, ..b }, frame)?;
-        self.pill.place(frame, view);
+        let image = bitmap_image(pill, Rect { x: 0, y: 0, ..b }, frame)?;
+        let bounds = flip(frame);
+        // Keep the same content view during typing and progress updates.
+        unsafe {
+            let panel = self.pill.0;
+            if self.bounds.size.width == 0. {
+                let view = new_image_view(frame);
+                msg!(view, c"setImage:", (), Id => image);
+                self.pill.place(frame, view);
+            } else {
+                let view = msg!(panel, c"contentView", Id);
+                let old = self.bounds;
+                if bounds.origin.x != old.origin.x
+                    || bounds.origin.y != old.origin.y
+                    || bounds.size.width != old.size.width
+                    || bounds.size.height != old.size.height
+                {
+                    msg!(panel, c"setFrame:display:", (), CGRect => frame, bool => false);
+                }
+                msg!(view, c"setImage:", (), Id => image);
+                msg!(panel, c"displayIfNeeded", ());
+            }
+        }
+        self.bounds = bounds;
         if self.visible {
             self.publish();
         }
@@ -393,9 +421,9 @@ impl Windows {
                     if !msg!(self.pill.0, c"isKeyWindow", bool) {
                         return Err(OverlayError::Backend("NSPanel.makeKeyWindow".into()));
                     }
-                } else {
-                    msg!(self.pill.0, c"orderOut:", (), Id => null_mut());
-                    msg!(self.pill.0, c"orderFrontRegardless", ());
+                } else if msg!(self.pill.0, c"isKeyWindow", bool) {
+                    // Release keyboard focus without hiding the bar on submit.
+                    msg!(self.pill.0, c"resignKeyWindow", ());
                 }
             }
         }
