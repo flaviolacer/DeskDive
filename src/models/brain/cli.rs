@@ -92,12 +92,70 @@ fn find(kind: Kind) -> Option<(PathBuf, bool)> {
 }
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
+// Drain stderr concurrently so a verbose CLI cannot block on a full pipe.
+// Keep a bounded tail in memory only. Never forward prompts or raw diagnostics.
+async fn diagnostic_tail(mut stream: tokio::process::ChildStderr) -> std::io::Result<Vec<u8>> {
+    let mut tail = Vec::with_capacity(8192);
+    let mut chunk = [0; 4096];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(tail);
+        }
+        tail.drain(..(tail.len() + n).saturating_sub(8192));
+        tail.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn cli_failure(tail: &[u8]) -> ModelError {
+    let text = String::from_utf8_lossy(tail).to_ascii_lowercase();
+    let detail = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default();
+    let has = |patterns: &[&str]| patterns.iter().any(|p| detail.contains(p));
+    if has(&[
+        "401 unauthorized",
+        "not logged in",
+        "please run codex login",
+        "authentication required",
+    ]) {
+        return ModelError::Unavailable("CLI login required".into());
+    }
+    let reason = if has(&[
+        "429 too many requests",
+        "rate limit exceeded",
+        "usage limit",
+        "quota exceeded",
+    ]) {
+        "CLI usage limit"
+    } else if has(&[
+        "connection refused",
+        "connection reset",
+        "error sending request",
+        "dns error",
+        "network is unreachable",
+    ]) {
+        "CLI connection failed"
+    } else if has(&[
+        "model_not_found",
+        "model is not supported",
+        "unsupported model",
+    ]) {
+        "CLI model unavailable"
+    } else {
+        "CLI process failed"
+    };
+    ModelError::Transport(reason.into())
+}
+
 async fn run(mut cmd: Command, stdin: Vec<u8>) -> Result<String> {
     let mut child = cmd
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| unavailable())?;
     let mut input = child.stdin.take().ok_or_else(unavailable)?;
@@ -111,14 +169,15 @@ async fn run(mut cmd: Command, stdin: Vec<u8>) -> Result<String> {
         input.write_all(&stdin).await?;
         input.shutdown().await
     };
-    let (_, n) =
-        tokio::try_join!(write, output.read_to_end(&mut bytes)).map_err(|_| unavailable())?;
+    let diagnostics = diagnostic_tail(child.stderr.take().ok_or_else(unavailable)?);
+    let (_, n, tail) = tokio::try_join!(write, output.read_to_end(&mut bytes), diagnostics)
+        .map_err(|_| unavailable())?;
     if n as u64 > MAX_BYTES {
         return Err(invalid());
     }
     let status = child.wait().await.map_err(|_| unavailable())?;
     if !status.success() {
-        return Err(ModelError::Transport("CLI process failed".into()));
+        return Err(cli_failure(&tail));
     }
     String::from_utf8(bytes).map_err(|_| invalid())
 }
@@ -800,6 +859,35 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn cli_errors_only_show_known_hints() {
+        for (line, hint) in [
+            ("401 Unauthorized", "CLI login required"),
+            ("429 Too Many Requests", "CLI usage limit reached"),
+            ("Connection reset", "CLI connection failed"),
+            ("model_not_found", "Check the selected CLI model"),
+            ("private diagnostic", "CLI exited with an error"),
+        ] {
+            let err = cli_failure(format!("user: usage limit\nERROR: {line} private").as_bytes());
+            assert_eq!(crate::settings::error_hint(&err), hint);
+            assert!(!err.to_string().contains("private"));
+        }
+    }
+
+    #[tokio::test]
+    async fn verbose_cli_failure_preserves_last_diagnostic() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "head -c 131072 /dev/zero >&2; echo 'ERROR: 429 Too Many Requests' >&2; exit 1",
+        ]);
+        let err = timeout(Duration::from_secs(5), run(cmd, vec![]))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(crate::settings::error_hint(&err), "CLI usage limit reached");
+    }
+
     #[test]
     fn failed_actions_are_not_reported_as_connection_errors() {
         use crate::control::ResultMsg;
