@@ -3,6 +3,7 @@
 
 extern bool dd_settings_apply(const char *, const char *, bool);
 extern void dd_settings_closed(void);
+extern void dd_center_on_bar(NSPanel *panel);
 extern int dd_cli_check(const char *, const char *, const char *, bool);
 static BOOL isCLI(NSString *adapter) {
     return [@[@"codex-cli",@"claude-code",@"dsh"] containsObject:adapter ?: @""];
@@ -293,7 +294,7 @@ static DDSettings *controller;
     [self changed:nil];
     [self refreshCLI:nil];
     if (!self.saved) [self message:@"Cannot load profile. Save to replace the invalid file." error:YES];
-    [self.panel center];
+    dd_center_on_bar(self.panel);
     [NSApp activateIgnoringOtherApps:YES];
     [self.panel makeKeyAndOrderFront:nil];
 }
@@ -617,7 +618,7 @@ extern void dd_history_reuse(const char *);
     if (parent) {
         [parent beginSheet:self.panel completionHandler:nil];
     } else {
-        [self.panel center];
+        dd_center_on_bar(self.panel);
         [NSApp activateIgnoringOtherApps:YES];
         [self.panel makeKeyAndOrderFront:nil];
     }

@@ -26,6 +26,8 @@ unsafe extern "C" {
     static NSDeviceRGBColorSpace: Id;
 }
 unsafe extern "C" {
+    fn dd_bar_frame(panel: Id, frame: *mut CGRect);
+    fn dd_move_bar(panel: Id, pointer: CGPoint, offset: CGPoint, dropped: bool, frame: *mut CGRect);
     fn pthread_main_np() -> i32;
     fn objc_allocateClassPair(parent: Id, name: *const c_char, extra: usize) -> Id;
     fn objc_registerClassPair(class: Id);
@@ -222,11 +224,17 @@ fn image_view(bitmap: &Pixmap, crop: Rect, frame: CGRect) -> Result<Id, OverlayE
     }
 }
 
+struct Drag {
+    start: CGPoint,
+    offset: CGPoint,
+    moved: bool,
+}
+
 pub(super) struct Windows {
     canvas: Panel,
     pill: Panel,
     bounds: CGRect,
-    scale: f64,
+    drag: Option<Drag>,
     visible: bool,
     pub(super) excluded: bool,
     editing: bool,
@@ -239,7 +247,7 @@ impl Windows {
             canvas: Panel::new(true)?,
             pill: Panel::new(false)?,
             bounds: CGRect::default(),
-            scale: 1.,
+            drag: None,
             visible: false,
             excluded: capture_capabilities().1,
             editing: false,
@@ -290,24 +298,16 @@ impl Windows {
                 self.canvas.place(frame, content);
             }
         }
-        let s = screens
-            .iter()
-            .find(|s| s.pixels.contains(b.x, b.y))
-            .unwrap_or(&screens[0]);
-        let x = b.x.clamp(
-            s.pixels.x,
-            s.pixels.x + s.pixels.width.saturating_sub(b.width) as i32,
-        );
-        let y = b.y.clamp(
-            s.pixels.y,
-            s.pixels.y + s.pixels.height.saturating_sub(b.height) as i32,
-        );
-        self.scale = s.scale;
-        self.bounds = CGRect::new(
-            &s.to_point(x, y),
-            &CGSize::new(f64::from(b.width) / s.scale, f64::from(b.height) / s.scale),
-        );
-        let frame = flip(self.bounds);
+        // Treat HUD layout units as points. The desktop canvas above remains
+        // in backing pixels, but the bar and its hit regions keep their size.
+        let mut frame = rect(0., 0., b.width.into(), b.height.into());
+        unsafe {
+            dd_bar_frame(self.pill.0, &mut frame);
+        }
+        if self.drag.as_ref().is_some_and(|drag| drag.moved) {
+            frame.origin = flip(self.bounds).origin;
+        }
+        self.bounds = flip(frame);
         let view = image_view(pill, Rect { x: 0, y: 0, ..b }, frame)?;
         self.pill.place(frame, view);
         if self.visible {
@@ -372,13 +372,49 @@ impl Windows {
             if !self.visible || msg!(event, c"window", Id) != self.pill.0 {
                 return false;
             }
-            let input = match msg!(event, c"type", usize) {
+            let kind = msg!(event, c"type", usize);
+            let input = match kind {
                 1 => {
-                    // leftMouseDown
                     let p = msg!(event, c"locationInWindow", CGPoint);
+                    let y = self.bounds.size.height - p.y;
+                    // Delay the orb's normal click only until release. Other
+                    // controls, especially Stop, stay active on mouse down.
+                    if p.x < 120. && y < 48. && self.bounds.size.width >= 350. {
+                        let start =
+                            msg!(self.pill.0,c"convertPointToScreen:",CGPoint, CGPoint => p);
+                        self.drag = Some(Drag {
+                            start,
+                            offset: p,
+                            moved: false,
+                        });
+                        return true;
+                    }
+                    UiInput::Click(p.x.floor() as i32, y.floor() as i32)
+                }
+                6 | 2 if self.drag.is_some() => {
+                    let mut drag = self.drag.take().unwrap();
+                    let pointer = msg!(class(c"NSEvent"), c"mouseLocation", CGPoint);
+                    drag.moved |= (pointer.x - drag.start.x).hypot(pointer.y - drag.start.y) >= 4.;
+                    if drag.moved {
+                        dd_move_bar(
+                            self.pill.0,
+                            pointer,
+                            drag.offset,
+                            kind == 2,
+                            &mut self.bounds,
+                        );
+                        self.publish();
+                    }
+                    if kind == 6 {
+                        self.drag = Some(drag);
+                        return true;
+                    }
+                    if drag.moved {
+                        return true;
+                    }
                     UiInput::Click(
-                        (p.x * self.scale).floor() as i32,
-                        ((self.bounds.size.height - p.y) * self.scale).floor() as i32,
+                        drag.offset.x.floor() as i32,
+                        (self.bounds.size.height - drag.offset.y).floor() as i32,
                     )
                 }
                 10 if self.editing => match msg!(event, c"keyCode", u16) {

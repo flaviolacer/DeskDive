@@ -106,6 +106,13 @@ In this branch, start `deskdive mcp` or `deskdive run --text-only` without
 clicking the input also opens **DeskDive Settings**. The controller pauses
 while the panel is open. Close the panel before resuming MCP automation.
 
+Drag the status dot or the label on the left to move the bar between
+displays. Settings and History open on the same display as the bar.
+DeskDive saves the display UUID and relative position in
+`~/.config/deskdive/position.json` on drop. If that display is disconnected,
+the bar uses the primary display until the saved display returns or you
+drag the bar again. Moving the bar leaves the capture selection unchanged.
+
 1. Select Ollama, OpenAI, Gemini, DeepSeek, Anthropic or an OpenAI-compatible
    endpoint. Gemini uses its chat compatibility endpoint, not the voice API.
 2. Enter the API key if needed. **Test Connection** requests the model list
