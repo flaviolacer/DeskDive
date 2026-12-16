@@ -5,9 +5,16 @@ use super::*;
 use tokio::io::AsyncReadExt;
 use tokio::time::{Duration, Instant, timeout_at};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+static MCP: AtomicBool = AtomicBool::new(false);
+pub(crate) fn is_mcp() -> bool {
+    MCP.load(Ordering::Relaxed)
+}
+
 const GRACE: Duration = Duration::from_secs(3);
 
 pub async fn desktop_input() -> Result<Option<impl AsyncBufRead + Unpin>, McpError> {
+    MCP.store(true, Ordering::Relaxed);
     discover(BufReader::new(io::stdin()), io::stdout()).await
 }
 

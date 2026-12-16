@@ -9,6 +9,8 @@ use super::{render::Renderer, *};
 
 #[cfg(target_os = "macos")]
 pub(super) mod editor;
+#[cfg(target_os = "macos")]
+mod lease;
 #[cfg(test)]
 mod tests;
 #[cfg(target_os = "macos")]
@@ -159,6 +161,14 @@ impl NativeOverlay {
         let worker = thread::Builder::new()
             .name("deskdive-overlay".into())
             .spawn(move || {
+                #[cfg(target_os = "macos")]
+                let lease = match lease::Lease::current() {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ = ready.send(Err(e));
+                        return;
+                    }
+                };
                 let windows = match create() {
                     Ok(w) => w,
                     Err(e) => {
@@ -167,6 +177,10 @@ impl NativeOverlay {
                     }
                 };
                 let mut hud = Hud::new(windows, sink.clone());
+                #[cfg(target_os = "macos")]
+                {
+                    hud.lease = lease;
+                }
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
@@ -234,6 +248,8 @@ impl Overlay for NativeOverlay {
 }
 
 struct Hud<S> {
+    #[cfg(target_os = "macos")]
+    lease: Option<lease::Lease>,
     windows: S,
     events: Events,
     renderer: Renderer,
@@ -256,6 +272,8 @@ impl<S: Surfaces> Hud<S> {
         Self {
             windows,
             events,
+            #[cfg(target_os = "macos")]
+            lease: None,
             renderer: Renderer::new(),
             scene: None,
             workspace: Rect {
@@ -277,6 +295,14 @@ impl<S: Surfaces> Hud<S> {
         }
     }
 
+    fn owns_bar(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(l) = &self.lease {
+            return l.owned();
+        }
+        true
+    }
+
     fn request(&mut self, command: Command) -> ResultOf<()> {
         match command {
             Command::Present(scene) => self.present(scene),
@@ -285,7 +311,7 @@ impl<S: Surfaces> Hud<S> {
                 if self.windows.capture_excluded()? {
                     return Ok(());
                 }
-                if self.hidden == 0 && self.scene.is_some() {
+                if self.hidden == 0 && self.scene.is_some() && self.owns_bar() {
                     if self.editing {
                         self.windows.set_editing(false)?;
                     }
@@ -295,7 +321,7 @@ impl<S: Surfaces> Hud<S> {
                 Ok(())
             }
             Command::Restore => {
-                if self.hidden == 1 && self.scene.is_some() {
+                if self.hidden == 1 && self.scene.is_some() && self.owns_bar() {
                     self.windows.set_visible(true)?;
                     if self.editing {
                         self.windows.set_editing(true)?;
@@ -344,8 +370,26 @@ impl<S: Surfaces> Hud<S> {
             )?;
             frame.layout
         };
-        if self.hidden == 0 {
-            if self.scene.is_none() {
+        let initial = self.scene.is_none();
+        #[cfg(target_os = "macos")]
+        let initial = initial && self.lease.is_none();
+        #[cfg(target_os = "macos")]
+        if let Some(l) = &mut self.lease {
+            l.update(
+                !matches!(scene.pill, PillState::Ready | PillState::Terminated)
+                    || !scene.shapes.is_empty(),
+                true,
+                |v| {
+                    if self.hidden == 0 {
+                        self.windows.set_visible(v)
+                    } else {
+                        Ok(())
+                    }
+                },
+            )?;
+        }
+        if self.hidden == 0 && self.owns_bar() {
+            if initial {
                 self.windows.set_visible(true)?;
             }
             if editing != self.editing {
@@ -406,6 +450,20 @@ impl<S: Surfaces> Hud<S> {
         let Some(scene) = &self.scene else {
             return Ok(());
         };
+        #[cfg(target_os = "macos")]
+        if let Some(l) = &mut self.lease {
+            if self.hidden == 0
+                && inputs.is_empty()
+                && !crate::settings::open()
+                && scene.pill == PillState::Ready
+                && scene.shapes.is_empty()
+            {
+                l.update(false, false, |v| self.windows.set_visible(v))?;
+            }
+            if !l.owned() {
+                return Ok(());
+            }
+        }
         let state = scene.pill.clone();
         let now = Instant::now();
         let countdown = state.countdown(now);
