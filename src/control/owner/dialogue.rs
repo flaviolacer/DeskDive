@@ -40,7 +40,7 @@ impl Drop for Dialogue {
 }
 
 impl Owner {
-    pub(super) async fn command(&mut self, text: String, reply: Option<Reply<()>>) {
+    pub(super) async fn command(&mut self, text: String, reply: Option<Reply<()>>, bar: bool) {
         let error = if matches!(self.status.state, Terminated | Paused | Reviewing) {
             ControlError::Blocked(self.status.state)
         } else if text.trim().is_empty() {
@@ -48,6 +48,7 @@ impl Owner {
         } else if let Err(error) = self.interrupt(Running).await {
             error
         } else {
+            self.bar_turn = bar;
             self.listen();
             self.prepare_brain(BrainInput::Text(text), reply);
             return;
@@ -60,6 +61,16 @@ impl Owner {
     fn prepare_brain(&mut self, input: BrainInput, reply: Option<Reply<()>>) {
         let mut work = self.work();
         let request = self.config.capture.clone();
+        #[cfg(target_os = "macos")]
+        let (input, request) = {
+            let (mut input, mut request) = (input, request);
+            if self.bar_turn
+                && let BrainInput::Text(ref mut text) = input
+            {
+                crate::settings::prepare(text, &mut request);
+            }
+            (input, request)
+        };
         let scene = self.scene();
         self.job = Some(Box::pin(async move {
             let result = async {
@@ -86,10 +97,12 @@ impl Owner {
         let ctx = self.context();
         let token = ctx.cancellation_token.clone();
         let deadline = ctx.deadline;
-        let events = self
-            .models
-            .brain
-            .open(ctx, stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed());
+        let brain = &self.models.brain;
+        #[cfg(target_os = "macos")]
+        let selected = self.bar_turn.then(crate::settings::brain).flatten();
+        #[cfg(target_os = "macos")]
+        let brain = selected.as_ref().unwrap_or(brain);
+        let events = brain.open(ctx, stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed());
         self.dialogue = Some(Dialogue {
             input,
             events,
@@ -149,6 +162,10 @@ impl Owner {
                 let _ = self.present().await;
             }
             Some(Err(error)) => {
+                #[cfg(target_os = "macos")]
+                if self.bar_turn {
+                    crate::settings::notice("Brain failed · test connection");
+                }
                 let _ = self.events.send(SessionEvent::Error(error.to_string()));
                 let _ = self.interrupt(Paused).await;
             }
@@ -156,6 +173,10 @@ impl Owner {
                 let _ = self.interrupt(Paused).await;
             }
             Some(Ok(BrainEvent::TextDelta(text))) => {
+                #[cfg(target_os = "macos")]
+                if self.bar_turn {
+                    crate::settings::answer(&text);
+                }
                 let _ = self.events.send(SessionEvent::Text(text));
             }
         }
@@ -201,7 +222,7 @@ impl Owner {
         let prompt = match event {
             Some(Ok(SpeechEvent::Final(text))) if !text.trim().is_empty() => {
                 if self.status.state == Running {
-                    self.command(text, None).await;
+                    self.command(text, None, false).await;
                     return;
                 }
                 BrainInput::Text(text)
