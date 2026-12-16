@@ -209,6 +209,7 @@ pub(crate) fn error_hint(error: &crate::models::ModelError) -> &'static str {
             _ => "Model unavailable · check settings",
         },
         Protocol(reason) => match reason.as_str() {
+            "MCP correction limit" => "Repeated invalid MCP actions · check Diagnostics",
             "Invalid CLI reply" => "Invalid CLI reply",
             "CLI action limit reached" => "CLI action limit reached",
             "Action ran · capture failed" => "Action ran · capture failed",

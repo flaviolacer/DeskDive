@@ -341,14 +341,13 @@ impl Session {
                 tokio::select! {
                     event=stream.next()=>event?,
                     call=b.calls.recv()=>{
-                        let call=call.ok_or_else(unavailable)?;
-                        if call.revision!=b.revision{
-                            let _=call.reply.send(json!({"isError":true,"content":[{"type":"text","text":"Stale revision. No action taken. Use only the last returned observation."}]}));
+                        let Some(decision) = b.accept(call.ok_or_else(unavailable)?)? else {
                             continue;
+                        };
+                        if metrics() {
+                            eprintln!("dd-metric mcp revision={} action={}", b.revision, decision.tool);
                         }
-                        b.pending=Some(call.reply);
-                        if metrics(){eprintln!("dd-metric mcp revision={} action={}",b.revision,call.decision.tool);}
-                        return Ok(call.decision);
+                        return Ok(decision);
                     }
                 }
             } else {

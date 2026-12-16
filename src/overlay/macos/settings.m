@@ -120,10 +120,10 @@ extern void dd_history_free(char *);
     self.panel.title = @"CLI Diagnostics";
     self.panel.releasedWhenClosed = NO;
     NSView *root = self.panel.contentView;
-    self.toggle = [NSButton checkboxWithTitle:@"Record CLI diagnostics for this session" target:self action:@selector(toggleRecording:)];
+    self.toggle = [NSButton checkboxWithTitle:@"Include detailed CLI diagnostics for this session" target:self action:@selector(toggleRecording:)];
     self.toggle.frame = NSMakeRect(21,432,680,26);
     [root addSubview:self.toggle];
-    NSTextField *hint = [NSTextField wrappingLabelWithString:@"The last 100 calls stay in memory. Turning this off clears them. Prompts, screenshots and typed text are excluded. Token counts depend on the CLI."];
+    NSTextField *hint = [NSTextField wrappingLabelWithString:@"Error summaries are automatic. Up to 100 entries stay in memory. No prompts, screenshots or typed text. Turning details off clears existing entries."];
     hint.font = [NSFont systemFontOfSize:12];
     hint.textColor = NSColor.secondaryLabelColor;
     hint.frame = NSMakeRect(24,387,672,40);
@@ -165,7 +165,8 @@ extern void dd_history_free(char *);
     time.dateFormat = @"HH:mm:ss";
     for (NSDictionary *row in log[@"rows"]) {
         NSString *stamp = [time stringFromDate:[NSDate dateWithTimeIntervalSince1970:[row[@"at"] doubleValue]]];
-        [text appendFormat:@"#%@  %@   %@   %@ / %@   %@ ms\n", row[@"id"], stamp, row[@"stage"], row[@"cli"], row[@"model"], row[@"ms"] ?: @"…"];
+        if (!row[@"model"]) [text appendFormat:@"#%@  %@   %@   %@\n",row[@"id"],stamp,row[@"stage"],row[@"cli"]];
+        else [text appendFormat:@"#%@  %@   %@   %@ / %@   %@ ms\n", row[@"id"], stamp, row[@"stage"], row[@"cli"], row[@"model"], row[@"ms"] ?: @"…"];
         if ([row[@"attempt"] integerValue] > 1) [text appendFormat:@"Attempt %@   ",row[@"attempt"]];
         if (row[@"proposal"]) [text appendFormat:@"Review of %@   ", row[@"proposal"]];
         [text appendFormat:@"%@   %@\n", row[@"action"] ?: @"No action", row[@"status"]];
@@ -182,7 +183,7 @@ extern void dd_history_free(char *);
         [text appendString:@"\n"];
     }
     self.reportCopy.enabled = self.clearButton.enabled = text.length > 0;
-    self.report.string = text.length ? text : (active ? @"Run a command in the bar, then return here to view the report." : @"Recording is off.");
+    self.report.string = text.length ? text : (active ? @"Run a command in the bar, then return here to view the report." : @"No errors recorded in this session.");
     [self.report scrollRangeToVisible:NSMakeRange(0,0)];
 }
 - (void)toggleRecording:(NSButton *)sender { [self reload:sender.state == NSControlStateValueOn ? 1 : 0]; }

@@ -1,4 +1,4 @@
-//! Per-process, opt-in diagnostics. Never retain prompts, action arguments,
+//! Per-process error summaries and opt-in detailed diagnostics. Never retain prompts, action arguments,
 //! screenshots, raw stderr or arbitrary provider-controlled strings.
 use super::*;
 use std::{
@@ -185,6 +185,38 @@ pub(super) fn provider_error(e: &Value) {
     }
 }
 
+// Error-only records deliberately use static labels and allowlisted action
+// names. Do not enable verbose capture or retain raw model/provider output.
+impl Log {
+    fn summary(&mut self, mut data: Value) {
+        self.seq += 1;
+        if self.entries.len() >= 100 {
+            self.entries.pop_front();
+        }
+        data["id"] = json!(self.seq);
+        data["at"] = json!(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        );
+        self.entries.push_back(Entry {
+            id: self.seq,
+            start: Instant::now(),
+            data,
+        });
+    }
+}
+pub(super) fn rejection(name: &str, code: &'static str, attempt: usize) {
+    let action = action(name);
+    if let Ok(mut log) = LOG.lock() {
+        log.summary(json!({"stage":"MCP validation","cli":"codex","action":action,"code":code,"attempt":attempt,"status":"Rejected before execution"}));
+    }
+    if env::var_os("DESKDIVE_CLI_METRICS").is_some() {
+        eprintln!("dd-metric rejected action={action} code={code} attempt={attempt}");
+    }
+}
+
 struct Call(u64);
 impl Drop for Call {
     fn drop(&mut self) {
@@ -217,7 +249,15 @@ pub(super) async fn trace(
         log.entries.push_back(Entry{id,start:Instant::now(),data});
         id
     });
-    let Some(id) = id else { return f.await };
+    let Some(id) = id else {
+        let result = f.await;
+        if let Err(e) = &result
+            && let Ok(mut log) = LOG.lock()
+        {
+            log.summary(json!({"stage":stage,"cli":cli.kind.name(),"status":crate::settings::error_hint(e),"attempt":retry::attempt_number()}));
+        }
+        return result;
+    };
     let _guard = Call(id);
     CALL.scope(id, async {
         let result = f.await;
@@ -295,6 +335,23 @@ pub(super) fn exec_result(bytes: &[u8], ok: bool) -> Option<Result<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_errors_are_bounded_and_redacted() {
+        let mut log = Log::default();
+        assert!(!log.enabled);
+        for _ in 0..105 {
+            let err = ModelError::Transport("private-input".into());
+            log.summary(json!({"action":action("private-input"),"status":crate::settings::error_hint(&err)}));
+        }
+        assert_eq!(log.entries.len(), 100);
+        assert_eq!(log.entries.front().unwrap().id, 6);
+        assert!(
+            log.entries
+                .iter()
+                .all(|row| !row.data.to_string().contains("private-input"))
+        );
+    }
+
     #[test]
     fn distinguishes_retries_from_quota() {
         let msg = "exceeded retry limit, last status: 429 Too Many Requests";
