@@ -12,11 +12,19 @@ use crate::{
 };
 
 pub(super) fn declarations() -> Vec<Value> {
+    declarations_with_targets(true)
+}
+
+pub(super) fn declarations_with_targets(allow_queries: bool) -> Vec<Value> {
     let coordinate = json!({"type":"number", "minimum":0, "maximum":1});
     let point =
         json!({"type":"object","properties":{"x":coordinate,"y":coordinate},"required":["x","y"]});
-    let target = json!({"type":"object","description":"Supply either a query or a point normalized to [0,1].",
-        "properties":{"query":{"type":"string"},"point":point}});
+    let target = if allow_queries {
+        json!({"type":"object","description":"Supply either a query or a point normalized to [0,1].",
+        "properties":{"query":{"type":"string"},"point":point}})
+    } else {
+        json!({"type":"object", "properties":{"point":point}, "required":["point"], "additionalProperties":false})
+    };
     let string = json!({"type":"string"});
     let rect = json!({
         "type":"object",

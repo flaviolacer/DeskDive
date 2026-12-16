@@ -166,6 +166,35 @@ pub(crate) fn hint() -> Option<String> {
     }
     (!DEFAULT.load(Acquire)).then(|| "Set up Brain in Settings".to_string())
 }
+// Never show raw model output, command text, provider errors or credentials.
+pub(crate) fn error_hint(error: &crate::models::ModelError) -> &'static str {
+    use crate::models::ModelError::*;
+    match error {
+        Config(_) | MissingEnv { .. } => "Check Brain settings",
+        DeadlineExceeded => "Model timed out",
+        Cancelled => "Request cancelled",
+        Transport(reason) if reason == "CLI process failed" => "CLI exited with an error",
+        Transport(_) => "Model connection failed",
+        Unavailable(reason) => match reason.as_str() {
+            "CLI login required" => "CLI login required",
+            "Missing DeepSeek key" => "Missing DeepSeek key",
+            _ => "Model unavailable · check settings",
+        },
+        Protocol(reason) => match reason.as_str() {
+            "Invalid CLI reply" => "Invalid CLI reply",
+            "CLI action limit reached" => "CLI action limit reached",
+            "Action ran · capture failed" => "Action ran · capture failed",
+            "Target not found" => "Target not found",
+            "Desktop action failed" => "Desktop action failed",
+            "Repeated action blocked" => "Repeated action blocked",
+            "Screen changed · try again" => "Screen changed · try again",
+            "Desktop action rejected" => "Desktop action rejected",
+            "Invalid desktop action" | "Malformed model event" => "Invalid action from model",
+            _ => "Invalid model reply",
+        },
+    }
+}
+
 pub(crate) fn notice(s: &str) {
     *NOTICE.lock().unwrap() = s.to_owned();
 }

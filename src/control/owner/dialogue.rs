@@ -164,7 +164,7 @@ impl Owner {
             Some(Err(error)) => {
                 #[cfg(target_os = "macos")]
                 if self.bar_turn {
-                    crate::settings::notice("Brain failed · test connection");
+                    crate::settings::notice(crate::settings::error_hint(&error));
                 }
                 let _ = self.events.send(SessionEvent::Error(error.to_string()));
                 let _ = self.interrupt(Paused).await;

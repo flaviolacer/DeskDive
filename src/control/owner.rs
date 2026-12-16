@@ -120,6 +120,14 @@ impl Owner {
             tokio::select! {
                 biased;
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                    #[cfg(target_os = "macos")]
+                    if self.bar_turn {
+                        crate::settings::notice(if self.pending.is_some() {
+                            "Confirmation expired"
+                        } else {
+                            "Model timed out"
+                        });
+                    }
                     let _ = self.events.send(SessionEvent::Error(if self.pending.is_some() {
                         "Confirmation expired. The action was cancelled.".into()
                     } else {
