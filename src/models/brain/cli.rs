@@ -399,14 +399,18 @@ fn parse(kind: Kind, raw: &str) -> Result<Decision> {
     Ok(reply)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Focus {
+    app: String,
+    #[serde(default)]
+    continue_task: bool,
+}
+
 impl Decision {
-    fn focus_target(&self, task: &str) -> Result<String> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Focus {
-            app: String,
-        }
-        let Focus { app } = serde_json::from_str(&self.arguments).map_err(|_| invalid())?;
+    fn focus_target(&self, task: &str) -> Result<Focus> {
+        let Focus { app, continue_task } =
+            serde_json::from_str(&self.arguments).map_err(|_| invalid())?;
         let name = app.trim().to_lowercase();
         let text = task.to_lowercase();
         if name.is_empty()
@@ -420,7 +424,10 @@ impl Decision {
         {
             return Err(invalid());
         }
-        Ok(app.trim().to_string())
+        Ok(Focus {
+            app: app.trim().to_string(),
+            continue_task,
+        })
     }
 
     fn update(&self) -> Result<Option<crate::control::Update>> {
@@ -451,6 +458,7 @@ fn action_result(result: crate::control::ResultMsg) -> Result<Value> {
             "Action ran · capture failed"
         }
         ResultMsg::Failed(reason) if reason.contains("Target not found") => "Target not found",
+        ResultMsg::Failed(reason) if reason == "App focus changed" => "Screen changed · try again",
         ResultMsg::Failed(_) => "Desktop action failed",
         ResultMsg::Nack { reason, .. } if reason.starts_with("Repeated identical") => {
             "Repeated action blocked"
@@ -478,110 +486,155 @@ impl Brain for Cli {
                 3 => return Err(ModelError::Unavailable("Missing DeepSeek key".into())),
                 _ => return Err(unavailable()),
             }
-            let mut history = Vec::new();
-            let mut seq = 0;
-            let mut actions: Vec<_> = tools::declarations_with_targets(false)
-                .into_iter()
-                .filter(|v| {
-                    matches!(
-                        v["name"].as_str(),
-                        Some(
-                            "click"
-                                | "move"
-                                | "drag"
-                                | "scroll"
-                                | "key"
-                                | "text"
-                                | "inspect"
-                                | "wait"
-                                | "stop"
-                        )
+            cli.drive(ctx, input, task, events).await
+        })
+    }
+}
+
+impl Cli {
+    async fn drive(
+        &self,
+        ctx: Ctx,
+        mut input: Input<BrainInput>,
+        task: String,
+        events: transport::Events<BrainEvent>,
+    ) -> Result<()> {
+        let mut history = Vec::new();
+        let mut seq = 0;
+        let mut actions: Vec<_> = tools::declarations_with_targets(false)
+            .into_iter()
+            .filter(|v| {
+                matches!(
+                    v["name"].as_str(),
+                    Some(
+                        "click"
+                            | "move"
+                            | "drag"
+                            | "scroll"
+                            | "key"
+                            | "text"
+                            | "inspect"
+                            | "wait"
+                            | "stop"
                     )
-                })
-                .collect();
-            actions.push(json!({
+                )
+            })
+            .collect();
+        actions.push(json!({
                 "name":"focus_app",
-                "description":"Bring an already running macOS app named by the user to the foreground. Works even if its window is hidden. Ends this task.",
-                "parameters":{"type":"object","properties":{"app":{"type":"string"}},"required":["app"],"additionalProperties":false}
+                "description":"Bring an already running macOS app named by the user to the foreground. Works even if its window is hidden. Set continue_task true when work remains after focusing, false for a simple switch.",
+                "parameters":{"type":"object","properties":{"app":{"type":"string"},"continue_task":{"type":"boolean"}},"required":["app","continue_task"],"additionalProperties":false}
             }));
-            for _ in 0..8 {
-                let mut scene = tools::Scene::default();
-                let image = match input.next().now_or_never() {
-                    Some(Some(BrainInput::Observation {
-                        observation: o,
-                        scene_revision,
-                    })) => {
-                        scene.observation_id = Some(o.observation_id);
-                        scene.revision = scene_revision;
-                        Some(media::jpeg(o.frame, 1440).await?)
+        // Allow one final answer after the last action. The controller sends
+        // the action receipt followed by the new observation on this stream.
+        const MAX_ACTIONS: usize = 8;
+        let mut previous_id = None;
+        for step in 0..=MAX_ACTIONS {
+            let mut scene = tools::Scene::default();
+            let observation = if step == 0 {
+                input.next().now_or_never().flatten()
+            } else {
+                Some(input.next().await.ok_or_else(invalid)?)
+            };
+            let image = match observation {
+                Some(BrainInput::Observation {
+                    observation: o,
+                    scene_revision,
+                }) => {
+                    if previous_id.is_some_and(|id| o.observation_id <= id) {
+                        return Err(ModelError::Protocol("Screen changed · try again".into()));
                     }
-                    Some(Some(_)) => return Err(invalid()),
-                    _ => None,
-                };
-                let prompt = format!(
-                    "{FORMAT}\nIf needed, propose ONE action by tool name with text empty. Only act on the user's explicit request. For requests to focus, select or switch to a named app, use focus_app even when the app is not visible. Selecting Terminal is not running a shell command. Copy the app name from the user request. Use point targets normalized to [0,1] from the top left. If you cannot identify the target, use done and explain why. Never guess a location. If no screen is provided, answer only. Allowed tools: {}\nTask and previous steps: {}",
-                    Value::Array(actions.clone()),
-                    json!({"task":task,"steps":history})
-                );
-                let decision = cli.decide(&prompt, image).await?;
-                let focus = decision.tool == "focus_app";
-                let proposed = if focus {
-                    Some(crate::control::Update::SemanticAction {
-                        intent: "focus_app".into(),
-                        target: decision.focus_target(&task)?,
-                        expected_effect: "App in foreground".into(),
-                    })
-                } else {
-                    decision.update()?
-                };
-                let Some(update) = proposed else {
-                    events.emit(BrainEvent::TextDelta(decision.text)).await?;
-                    return events.emit(BrainEvent::Finished).await;
-                };
-                if scene.observation_id.is_none() {
-                    return Err(invalid());
+                    scene.observation_id = Some(o.observation_id);
+                    scene.revision = scene_revision;
+                    Some(media::jpeg(o.frame, 1440).await?)
                 }
-                let id = uuid::Uuid::new_v4().to_string();
-                events
-                    .emit(scene.event(&ctx, &mut seq, id.clone(), update))
-                    .await?;
-                let Some(BrainInput::ToolResult { command_id, result }) = input.next().await else {
-                    return Err(invalid());
+                Some(_) => return Err(invalid()),
+                None => None,
+            };
+            let allowed = if step == MAX_ACTIONS {
+                &[][..]
+            } else {
+                actions.as_slice()
+            };
+            let prompt = format!(
+                r#"{FORMAT}
+Propose ONE action with empty text, only as requested by the user.
+For requests to switch to an app named in the task, use focus_app with its exact
+name, even if hidden. Set continue_task=false for a switch alone. If the user
+also wants to inspect or act in the app, set continue_task=true. Use the new
+screen and previous results to finish the original task. Do not refocus an
+already confirmed app. If its contents are still loading, use inspect with
+empty arguments once to refresh the screen. Verify the effect of each step. Never repeat input
+just because verification is uncertain. Do not type credentials or infer a
+server, user or command from ambiguous evidence. For secrets or missing
+details, use done and ask the user. If the target is unclear, do not guess.
+Use normalized point targets in [0,1] from the top left.
+Without a screen or remaining tools, use done and report progress and any
+unfinished work.
+Allowed tools: {}
+Task and previous steps: {}"#,
+                serde_json::to_string(allowed).map_err(|_| invalid())?,
+                json!({"task":task,"steps":history})
+            );
+            let decision = self.decide(&prompt, image).await?;
+            let focus = (decision.tool == "focus_app")
+                .then(|| decision.focus_target(&task))
+                .transpose()?;
+            let proposed = if let Some(focus) = &focus {
+                Some(crate::control::Update::SemanticAction {
+                    intent: "focus_app".into(),
+                    target: focus.app.clone(),
+                    expected_effect: "App in foreground".into(),
+                })
+            } else {
+                decision.update()?
+            };
+            let Some(update) = proposed else {
+                events.emit(BrainEvent::TextDelta(decision.text)).await?;
+                return events.emit(BrainEvent::Finished).await;
+            };
+            if scene.observation_id.is_none() {
+                return Err(invalid());
+            }
+            if step == MAX_ACTIONS {
+                break;
+            }
+            previous_id = scene.observation_id;
+            let id = uuid::Uuid::new_v4().to_string();
+            events
+                .emit(scene.event(&ctx, &mut seq, id.clone(), update))
+                .await?;
+            let Some(BrainInput::ToolResult { command_id, result }) = input.next().await else {
+                return Err(invalid());
+            };
+            if command_id != id {
+                return Err(invalid());
+            }
+            if let Some(focus) = focus {
+                use crate::{
+                    control::{Evidence, ResultMsg},
+                    models::Verdict,
                 };
-                if command_id != id {
-                    return Err(invalid());
-                }
-                // Finish locally. Never send the newly focused app's contents
-                // to the model to confirm a simple switch.
-                if focus {
-                    use crate::{
-                        control::{Evidence, ResultMsg},
-                        models::Verdict,
-                    };
-                    let app = decision.focus_target(&task)?;
-                    let message = match result {
-                        ResultMsg::Verified(Evidence {
-                            verdict: Verdict::Confirmed { .. },
-                            ..
-                        }) => format!("✓ {app}"),
-                        ResultMsg::Failed(ref reason) if reason == "App focus unconfirmed" => {
-                            format!("Cannot focus {app}")
-                        }
-                        other => {
-                            action_result(other)?;
-                            return Err(invalid());
-                        }
-                    };
+                let finish = match &result {
+                    ResultMsg::Verified(Evidence {
+                        verdict: Verdict::Confirmed { .. },
+                        ..
+                    }) => (!focus.continue_task).then(|| format!("✓ {}", focus.app)),
+                    ResultMsg::Failed(reason) if reason == "App focus unconfirmed" => {
+                        Some(format!("Cannot focus {}", focus.app))
+                    }
+                    _ => return Err(ModelError::Protocol("Desktop action rejected".into())),
+                };
+                if let Some(message) = finish {
                     events.emit(BrainEvent::TextDelta(message)).await?;
                     return events.emit(BrainEvent::Finished).await;
                 }
-                let result = action_result(result)?;
-                history.push(
-                    json!({"tool":decision.tool,"arguments":decision.arguments,"result":result}),
-                );
             }
-            Err(ModelError::Protocol("CLI action limit reached".into()))
-        })
+            let result = action_result(result)?;
+            history
+                .push(json!({"tool":decision.tool,"arguments":decision.arguments,"result":result}));
+        }
+        Err(ModelError::Protocol("CLI action limit reached".into()))
     }
 }
 
@@ -652,7 +705,8 @@ mod tests {
         assert_eq!(
             decision
                 .focus_target("Foque e escolha o terminal.")
-                .unwrap(),
+                .unwrap()
+                .app,
             "Terminal"
         );
         assert!(decision.focus_target("Foque o TerminalX").is_err());
@@ -782,6 +836,144 @@ echo '{"tool":"done","arguments":"{}","text":"OK"}'
         );
         assert_eq!(cli.status().await, 0);
         assert_eq!(cli.decide("hello", None).await.unwrap().text, "OK");
+    }
+
+    // Drive the same loop as the HUD with local CLI stand-ins. No account,
+    // network, real screen or keyboard is needed.
+    async fn chain(kind: Kind, follow: bool, stale: bool, success: bool) {
+        use crate::{
+            control::{Evidence, ResultMsg},
+            models::Verdict,
+        };
+        use futures::channel::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("mock");
+        let reply = |tool: &str, args: Value, text: &str| {
+            let msg = json!({"tool":tool,"arguments":args.to_string(),"text":text}).to_string();
+            if kind == Kind::Claude {
+                json!({"type":"result","is_error":false,"result":msg}).to_string()
+            } else {
+                msg
+            }
+        };
+        let script = format!(
+            r#"#!/bin/sh
+body=$(cat)
+case "$body" in
+    *typed-marker*) printf '%s\n' '{}' ;;
+    *observation_id*) printf '%s\n' '{}' ;;
+    *) printf '%s\n' '{}' ;;
+esac
+"#,
+            reply("done", json!({}), "complete"),
+            reply("text", json!({"text":"typed-marker"}), ""),
+            reply(
+                "focus_app",
+                json!({"app":"Notes","continue_task":follow}),
+                ""
+            )
+        );
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = Cli {
+            kind,
+            binary,
+            bundled: false,
+            model: String::new(),
+            effort: String::new(),
+        };
+        let (tx, rx) = mpsc::unbounded();
+        let ctx = ctx();
+        let mut events = transport::output(ctx.clone(), move |events| async move {
+            cli.drive(ctx, rx.boxed(), "Focus Notes".into(), events)
+                .await
+        });
+        let mut o = FakeDesktop::new()
+            .observe(CaptureRequest::default())
+            .await
+            .unwrap();
+        o.frame = std::sync::Arc::new(image::RgbaImage::from_pixel(
+            260,
+            120,
+            image::Rgba([0, 0, 255, 255]),
+        ));
+        for i in 1..=2 {
+            o.observation_id = if stale { 1 } else { i };
+            tx.unbounded_send(BrainInput::Observation {
+                observation: o.clone(),
+                scene_revision: 7,
+            })
+            .unwrap();
+            let next = events.next().await.unwrap();
+            if stale && i == 2 {
+                assert!(matches!(next, Err(ModelError::Protocol(_))));
+                return;
+            }
+            let BrainEvent::Update { envelope, update } = next.unwrap() else {
+                panic!("missing action")
+            };
+            assert_eq!(envelope.observation_id, Some(i));
+            assert_eq!(envelope.scene_revision, 7);
+            if i == 1 {
+                assert!(matches!(update,Update::SemanticAction{target,..} if target=="Notes"));
+            } else {
+                assert!(
+                    matches!(update,Update::Ready(crate::control::Action::Text(t)) if t=="typed-marker")
+                );
+            }
+            let result = if success {
+                ResultMsg::Verified(Evidence {
+                    observation_id: i + 1,
+                    verdict: Verdict::Confirmed {
+                        reason: "ok".into(),
+                    },
+                    elapsed: Duration::ZERO,
+                })
+            } else {
+                ResultMsg::Failed("App focus unconfirmed".into())
+            };
+            tx.unbounded_send(BrainInput::ToolResult {
+                command_id: envelope.command_id,
+                result,
+            })
+            .unwrap();
+            if !follow || !success {
+                break;
+            }
+        }
+        o.observation_id = 3;
+        tx.unbounded_send(BrainInput::Observation {
+            observation: o,
+            scene_revision: 7,
+        })
+        .unwrap();
+        let expected = if !success {
+            "Cannot focus Notes"
+        } else if follow {
+            "complete"
+        } else {
+            "✓ Notes"
+        };
+        assert!(
+            matches!(events.next().await.unwrap().unwrap(),BrainEvent::TextDelta(t) if t==expected)
+        );
+        assert!(matches!(
+            events.next().await.unwrap().unwrap(),
+            BrainEvent::Finished
+        ));
+    }
+
+    #[tokio::test]
+    async fn all_cli_adapters_chain_focus_action_and_answer() {
+        for kind in [Kind::Codex, Kind::Claude, Kind::Dsh] {
+            chain(kind, true, false, true).await;
+        }
+    }
+    #[tokio::test]
+    async fn simple_failed_or_stale_focus_never_issues_another_action() {
+        chain(Kind::Codex, false, false, true).await;
+        chain(Kind::Codex, true, false, false).await;
+        chain(Kind::Codex, true, true, true).await;
     }
 
     #[tokio::test]

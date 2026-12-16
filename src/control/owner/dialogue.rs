@@ -21,6 +21,8 @@ impl From<Reply<ResultMsg>> for Destination {
 }
 
 pub(super) struct Dialogue {
+    #[cfg(target_os = "macos")]
+    pub focused_pid: Option<i32>,
     pub events: Output<BrainEvent>,
     pub deadline: Instant,
     pub input: mpsc::Sender<BrainInput>,
@@ -104,6 +106,8 @@ impl Owner {
         let brain = selected.as_ref().unwrap_or(brain);
         let events = brain.open(ctx, stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed());
         self.dialogue = Some(Dialogue {
+            #[cfg(target_os = "macos")]
+            focused_pid: None,
             input,
             events,
             token,

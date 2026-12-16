@@ -156,6 +156,10 @@ impl Owner {
                 }
                 (work, completion) = async { self.job.as_mut().unwrap().await }, if self.job.is_some() => {
                     self.job = None;
+                    #[cfg(target_os = "macos")]
+                    if self.bar_turn && let Some(dialogue) = &mut self.dialogue {
+                        dialogue.focused_pid = work.focused_pid;
+                    }
                     self.last = work.last;
                     self.capture_request = work.capture_request;
                     self.status.observation_id = self.last.as_ref().map(|o| o.observation_id);
@@ -521,6 +525,8 @@ impl Owner {
 
     fn work(&self) -> Work {
         Work {
+            #[cfg(target_os = "macos")]
+            focused_pid: self.dialogue.as_ref().and_then(|d| d.focused_pid),
             ctx: self.context(),
             verify: self.models.verify.clone(),
             motor: self.models.motor.clone(),
@@ -638,6 +644,19 @@ impl Owner {
             );
             return;
         }
+        #[cfg(target_os = "macos")]
+        let gate = if self.bar_turn
+            && reply.command_id.is_some()
+            && gate == Gate::Allow
+            && gate::submits_input(&update)
+        {
+            Gate::Review {
+                review_id: self.status.next_seq - 1,
+                deadline: Instant::now() + self.config.review_timeout,
+            }
+        } else {
+            gate
+        };
         if let Gate::Review {
             deadline,
             review_id,

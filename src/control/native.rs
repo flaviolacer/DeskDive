@@ -20,10 +20,17 @@ pub(super) fn focused(observation: &Observation, target: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) async fn focus_app(target: &str) -> Result<bool, ControlError> {
+pub(super) fn foreground_pid() -> i32 {
+    unsafe extern "C" {
+        fn dd_foreground_pid() -> i32;
+    }
+    unsafe { dd_foreground_pid() }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn focus_app(target: &str) -> Result<Option<i32>, ControlError> {
     unsafe extern "C" {
         fn dd_focus_running_app(name: *const std::ffi::c_char) -> i32;
-        fn dd_foreground_pid() -> i32;
     }
     let name = std::ffi::CString::new(target)
         .map_err(|_| ControlError::InvalidRequest("Invalid application name".into()))?;
@@ -31,15 +38,18 @@ pub(super) async fn focus_app(target: &str) -> Result<bool, ControlError> {
     // for the exact PID, since a Terminal window title may just be "zsh".
     let pid = unsafe { dd_focus_running_app(name.as_ptr()) };
     if pid <= 0 {
-        return Ok(false);
+        return Ok(None);
     }
     for _ in 0..30 {
-        if unsafe { dd_foreground_pid() } == pid {
-            return Ok(true);
+        if foreground_pid() == pid {
+            // macOS reports activation before the window is ordered in.
+            // Allow the animation and the app's first paint to finish.
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            return Ok((foreground_pid() == pid).then_some(pid));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Ok(false)
+    Ok(None)
 }
 
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {

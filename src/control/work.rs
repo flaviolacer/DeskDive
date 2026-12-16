@@ -10,6 +10,8 @@ use crate::{
 use super::*;
 
 pub(super) struct Work {
+    #[cfg(target_os = "macos")]
+    pub focused_pid: Option<i32>,
     pub ctx: Ctx,
     pub desktop: Arc<dyn DesktopBackend>,
     pub verify: Arc<dyn Verify>,
@@ -65,9 +67,25 @@ impl Work {
     // A failed refresh after an input cannot leave its original frame current.
     pub async fn after(&mut self) -> Result<Observation, ResultMsg> {
         self.last = None;
-        self.capture(self.capture_request.clone())
+        // An injected keystroke can be acknowledged before the focused
+        // application has drawn its new contents.
+        #[cfg(target_os = "macos")]
+        if self.focused_pid.is_some() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let after = self
+            .capture(self.capture_request.clone())
             .await
-            .map_err(|err| ResultMsg::Failed(format!("Action executed. Capture failed: {err}")))
+            .map_err(|err| ResultMsg::Failed(format!("Action executed. Capture failed: {err}")))?;
+        #[cfg(target_os = "macos")]
+        if self
+            .focused_pid
+            .is_some_and(|pid| native::foreground_pid() != pid)
+        {
+            self.last = None;
+            return Err(ResultMsg::Failed("App focus changed".into()));
+        }
+        Ok(after)
     }
 
     pub async fn apply(&self, id: u64, primitive: Primitive) -> Result<Receipt, ControlError> {
@@ -76,6 +94,13 @@ impl Work {
         tokio::task::yield_now().await;
         if self.ctx.cancellation_token.is_cancelled() {
             return Err(DesktopError::Cancelled.into());
+        }
+        #[cfg(target_os = "macos")]
+        if self
+            .focused_pid
+            .is_some_and(|pid| native::foreground_pid() != pid)
+        {
+            return Err(DesktopError::StaleObservation(id).into());
         }
         self.wait(
             self.desktop
@@ -157,10 +182,10 @@ impl Work {
                     }
                     #[cfg(target_os = "macos")]
                     "focus_app" => {
-                        let focused = self.wait(native::focus_app(&target)).await?;
-                        if !focused {
+                        let Some(pid) = self.wait(native::focus_app(&target)).await? else {
                             return Ok(ResultMsg::Failed("App focus unconfirmed".into()));
-                        }
+                        };
+                        self.focused_pid = Some(pid);
                         let after = match self.after().await {
                             Ok(frame) => frame,
                             Err(failure) => return Ok(failure),

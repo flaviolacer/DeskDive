@@ -183,6 +183,17 @@ pub(super) fn classify(update: &Update, review_id: u64, timeout: Duration) -> Ga
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn submits_input(update: &Update) -> bool {
+    match update {
+        Update::Ready(Action::Key { chord }) => chord
+            .iter()
+            .any(|key| key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return")),
+        Update::Ready(Action::Text(text)) => text.contains(['\n', '\r']),
+        _ => false,
+    }
+}
+
 pub(super) fn summary(update: &Update) -> String {
     let detail = match update {
         Update::Ready(Action::Key { chord }) => chord.join("+"),
@@ -230,6 +241,20 @@ pub(super) fn recheck(before: &Observation, after: &Observation) -> Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bar_submissions_require_review() {
+        for key in ["Enter", "return", "RETURN"] {
+            assert!(submits_input(&Update::Ready(Action::Key {
+                chord: vec![key.into()]
+            })));
+        }
+        for text in ["line\n", "line\rnext"] {
+            assert!(submits_input(&Update::Ready(Action::Text(text.into()))));
+        }
+        assert!(!submits_input(&Update::Ready(Action::Text("plain".into()))));
+    }
 
     fn click(x: f64, y: f64, button: MouseButton, count: u8) -> Update {
         Update::Ready(Action::Click {

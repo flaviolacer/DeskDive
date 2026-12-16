@@ -143,6 +143,14 @@ short prompt without a screenshot and may use quota. **Save** requires a
 successful test for the selected CLI and model. DeskDive checks credentials
 again on startup and before each command. The CLI manages authentication.
 
+For a simple switch such as “Focus Notes”, the command bar can finish on
+local confirmation. For “Focus Notes and read the heading”, the CLI can
+request a fresh view after focusing a named running app. Each decision uses
+the original task, previous action results and the newest observation.
+A task allows up to eight actions and a final answer within the session
+deadline. Switching apps manually can interrupt the sequence. Enter and
+multiline input from the macOS command bar require local confirmation.
+
 Local CLIs may send data to remote services. Codex and Claude receive
 screenshots. For DSH, macOS Vision extracts text and positions locally
 and sends those instead. Screen text can contain sensitive information.
