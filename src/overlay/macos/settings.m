@@ -109,7 +109,8 @@ static NSArray *providers(void) {
 static void showHistory(NSPanel *parent);
 @interface DDSettings : NSObject <NSWindowDelegate, NSURLSessionTaskDelegate, NSComboBoxDelegate>
 @property(strong) NSPanel *panel;
-@property(strong) NSPopUpButton *provider, *display, *language;
+@property(strong) NSPopUpButton *provider, *display, *language, *steps;
+@property(strong) NSTextField *keyLabel;
 @property(strong) NSComboBox *model;
 @property(strong) NSTextField *endpoint, *feedback, *privacy;
 @property(strong) NSSecureTextField *key;
@@ -245,7 +246,13 @@ static DDSettings *controller;
     self.levels = levels;
     self.key = [NSSecureTextField new];
     self.key.delegate = self;
-    [self row:@"API key" field:self.key y:274];
+    self.keyLabel = [self row:@"API key" field:self.key y:274];
+    self.steps = [NSPopUpButton new];
+    [self.steps addItemsWithTitles:@[@"8", @"16", @"24", @"32"]];
+    [self.steps selectItemWithTitle:self.saved[@"max_steps"] ?: @"16"];
+    self.steps.accessibilityLabel = @"Maximum steps per CLI task";
+    self.steps.toolTip = @"Includes questions and visual guidance. A higher limit may use more quota.";
+    [self add:self.steps x:155 y:274 w:355 h:26];
     self.display = [NSPopUpButton new];
     [self.display addItemWithTitle:@"All displays"];
     self.display.lastItem.representedObject = @"";
@@ -350,6 +357,9 @@ static DDSettings *controller;
     [self.model removeAllItems];
     [self.model addItemsWithObjectValues:p[3]];
     if ([p[1] isEqual:@"codex-cli"]) [self.model addItemsWithObjectValues:[self.levels.allKeys sortedArrayUsingSelector:@selector(compare:)]];
+    self.key.hidden = isCLI(p[1]);
+    self.steps.hidden = !self.key.hidden;
+    self.keyLabel.stringValue = self.key.hidden ? @"Max steps" : @"API key";
     self.endpoint.hidden = isCLI(p[1]);
     self.effort.hidden = !self.endpoint.hidden;
     self.endpointLabel.stringValue = self.endpoint.hidden ? @"Effort" : @"Endpoint";
@@ -385,7 +395,7 @@ static DDSettings *controller;
         if (!self.provider.selectedItem.enabled) return nil;
         return @{@"provider":p[0], @"adapter":p[1], @"endpoint":@"", @"keychain":@"no",
             @"model":self.model.stringValue, @"monitor":self.display.selectedItem.representedObject ?: @"",
-            @"language":@[@"",@"pt",@"en"][self.language.indexOfSelectedItem], @"tested":@"yes", @"effort":self.effort.indexOfSelectedItem > 0 ? self.effort.titleOfSelectedItem : @""};
+            @"language":@[@"",@"pt",@"en"][self.language.indexOfSelectedItem], @"tested":@"yes", @"max_steps":self.steps.titleOfSelectedItem, @"effort":self.effort.indexOfSelectedItem > 0 ? self.effort.titleOfSelectedItem : @""};
     }
     NSString *endpoint = self.endpoint.stringValue;
     while ([endpoint hasSuffix:@"/"]) endpoint = [endpoint substringToIndex:endpoint.length-1];

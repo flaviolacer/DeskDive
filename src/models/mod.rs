@@ -78,9 +78,21 @@ pub enum BrainInput {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BrainEvent {
+    #[cfg(target_os = "macos")]
+    AskUser(String),
+    #[cfg(target_os = "macos")]
+    WaitForUser(String),
+    #[cfg(target_os = "macos")]
+    TaskResult {
+        completed: bool,
+        message: String,
+    },
     TextDelta(String),
     Audio(Pcm),
-    Update { envelope: Envelope, update: Update },
+    Update {
+        envelope: Envelope,
+        update: Update,
+    },
     Interrupted,
     Finished,
 }

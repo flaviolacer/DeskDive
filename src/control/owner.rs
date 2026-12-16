@@ -31,7 +31,16 @@ enum Completion {
     ),
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq)]
+enum Handoff {
+    Question,
+    Manual,
+}
+
 pub(super) struct Owner {
+    #[cfg(target_os = "macos")]
+    handoff: Option<Handoff>,
     bar_turn: bool,
     // Original user text only. Never retain a stale screen, tool call or approval.
     #[cfg(target_os = "macos")]
@@ -69,6 +78,8 @@ impl Owner {
             bar_turn: false,
             #[cfg(target_os = "macos")]
             bar_goal: None,
+            #[cfg(target_os = "macos")]
+            handoff: None,
             status: ControlStatus {
                 session_id: Uuid::new_v4().to_string(),
                 generation_id: 1,
@@ -112,6 +123,10 @@ impl Owner {
                 state = self.status.state;
                 let _ = self.events.send(SessionEvent::State(state));
             }
+            #[cfg(target_os = "macos")]
+            let waiting = self.handoff.is_some();
+            #[cfg(not(target_os = "macos"))]
+            let waiting = false;
             let deadline = self
                 .pending
                 .as_ref()
@@ -187,7 +202,7 @@ impl Owner {
                     self.speech_event(speech).await;
                 }
                 event = async { self.dialogue.as_mut().unwrap().events.next().await },
-                    if self.dialogue.is_some() && self.job.is_none() && self.pending.is_none() && self.playback.is_none() => {
+                    if !waiting && self.dialogue.is_some() && self.job.is_none() && self.pending.is_none() && self.playback.is_none() => {
                     self.brain_event(event).await;
                 }
                 request = requests.recv(), if self.job.is_none() => match request {
@@ -269,6 +284,29 @@ impl Owner {
             }
             OverlayEvent::StopClicked => {
                 let _ = self.interrupt(Terminated).await;
+            }
+            #[cfg(target_os = "macos")]
+            OverlayEvent::BeginEdit | OverlayEvent::ResumeClicked
+                if self.handoff == Some(Handoff::Question) =>
+            {
+                self.status.state = Editing;
+                if self.present().await.is_err() {
+                    let _ = self.interrupt(Paused).await;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            OverlayEvent::ResumeClicked if self.handoff == Some(Handoff::Manual) => {
+                self.continue_bar(
+                    "User pressed Play after manual intervention. Verify the result.".into(),
+                );
+            }
+            #[cfg(target_os = "macos")]
+            OverlayEvent::SubmitCommand(answer)
+                if self.handoff == Some(Handoff::Question) && self.status.state == Editing =>
+            {
+                if !answer.trim().is_empty() {
+                    self.continue_bar(answer);
+                }
             }
             OverlayEvent::BeginEdit => {
                 #[cfg(target_os = "macos")]
@@ -403,7 +441,7 @@ impl Owner {
 
     async fn resume(&mut self) -> Result<(), ControlError> {
         #[cfg(target_os = "macos")]
-        if crate::settings::open() {
+        if self.handoff.is_some() || crate::settings::open() {
             return Err(ControlError::Blocked(Paused));
         }
         if self.status.state == Reviewing {
@@ -442,6 +480,7 @@ impl Owner {
     fn retire_generation(&mut self) {
         #[cfg(target_os = "macos")]
         {
+            self.handoff = None;
             if self.bar_goal.take().is_some() && self.status.state == Paused {
                 crate::settings::notice("");
             }
@@ -561,7 +600,24 @@ impl Owner {
                     }
                     let _ = self.interrupt(Paused).await;
                 }
-                let result = result.map(|input| self.open_brain(input));
+                let result = result.map(|input| {
+                    #[cfg(target_os = "macos")]
+                    if self.bar_turn
+                        && let Some(brain) = self.dialogue.as_mut()
+                    {
+                        // A handoff continues the live stream with a new observation.
+                        crate::settings::feedback::waiting();
+                        let _ = brain.input.try_send(input);
+                        if let Some(observation) = self.last.clone() {
+                            let _ = brain.input.try_send(BrainInput::Observation {
+                                observation,
+                                scene_revision: self.status.scene_revision,
+                            });
+                        }
+                        return;
+                    }
+                    self.open_brain(input)
+                });
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
                 }

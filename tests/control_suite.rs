@@ -1608,3 +1608,56 @@ async fn post_action_capture_failure_invalidates_the_old_frame_without_repeating
             .ends_with(&["hide", "observe", "restore"])
     );
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn bar_questions_and_manual_input_share_a_stream_without_capturing_while_waiting() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    io.hud.push(OverlayEvent::BeginEdit);
+    until_state(&control, SessionState::Editing).await;
+    io.hud.push(OverlayEvent::SubmitCommand("plan".into()));
+    until_inputs(&io, 2).await;
+    let (ctx, events) = io.brains.lock().unwrap()[0].clone();
+    for (i, event) in [
+        BrainEvent::AskUser("Title?".into()),
+        BrainEvent::AskUser("Date?".into()),
+        BrainEvent::WaitForUser("Select the window".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        events.unbounded_send(event).unwrap();
+        until_state(&control, SessionState::Paused).await;
+        let captures = io.captures.load(Ordering::SeqCst);
+        io.physical(key("x"));
+        io.physical(InputKind::Motion { dx: 110., dy: 35. });
+        assert!(control.observe(CaptureRequest::default()).await.is_err());
+        assert!(control.resume().await.is_err());
+        assert_eq!(io.captures.load(Ordering::SeqCst), captures);
+        if i < 2 {
+            io.hud.push(OverlayEvent::BeginEdit);
+            until_state(&control, SessionState::Editing).await;
+            io.hud
+                .push(OverlayEvent::SubmitCommand(["Demo", "Monday"][i].into()));
+        } else {
+            io.hud.push(OverlayEvent::ResumeClicked);
+        }
+        until_inputs(&io, 4 + 2 * i).await;
+        assert!(io.captures.load(Ordering::SeqCst) > captures);
+        assert!(!ctx.cancellation_token.is_cancelled());
+        assert_eq!(io.brains.lock().unwrap().len(), 1);
+    }
+    events
+        .unbounded_send(BrainEvent::TaskResult {
+            completed: true,
+            message: "Verified".into(),
+        })
+        .unwrap();
+    until_state(&control, SessionState::Ready).await;
+    assert!(io.applied.lock().unwrap().is_empty());
+    let inputs = io.brain_inputs.lock().unwrap();
+    assert!(matches!(&inputs[2], BrainInput::Text(s) if s=="Demo"));
+    assert!(matches!(&inputs[4], BrainInput::Text(s) if s=="Monday"));
+    assert!(matches!(&inputs[6], BrainInput::Text(s) if s.contains("Play")));
+}

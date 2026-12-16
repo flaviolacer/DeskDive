@@ -6,9 +6,22 @@ use std::sync::Mutex;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stage {
     Working,
+    Question,
+    Waiting,
+    Completed,
+    Failed,
     Reply,
     Error,
     Paused,
+}
+
+impl Stage {
+    pub(crate) fn multiline(self) -> bool {
+        matches!(
+            self,
+            Self::Reply | Self::Question | Self::Waiting | Self::Completed | Self::Failed
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -16,6 +29,19 @@ pub(crate) struct Feedback {
     pub stage: Stage,
     pub text: String,
     pub since: std::time::Instant,
+}
+
+impl Feedback {
+    pub(crate) fn height(&self, width: u32) -> u32 {
+        if !self.stage.multiline() {
+            return 30;
+        }
+        let columns = (width.saturating_sub(108) / 8).max(1);
+        10 + 18
+            * (self.text.chars().count() as u32)
+                .div_ceil(columns)
+                .clamp(2, 7)
+    }
 }
 
 static CURRENT: Mutex<Option<Feedback>> = Mutex::new(None);
@@ -76,6 +102,13 @@ pub(crate) fn action(update: &crate::control::Update) {
         Update::SemanticAction { intent, target, .. } if intent == "focus_app" => {
             return working(&format!("Focusing {target}…"));
         }
+        Update::Ready(
+            Action::Circle { .. }
+            | Action::Box { .. }
+            | Action::Label { .. }
+            | Action::Arrow { .. },
+        ) => "Highlighting the target…",
+        Update::Ready(Action::Clear) => "Clearing annotations…",
         Update::Ready(Action::Inspect { .. }) => "Checking the current screen…",
         Update::Ready(Action::Wait(_)) => "Waiting for the screen to update…",
         Update::Ready(Action::Key { .. }) => "Sending a keyboard shortcut…",

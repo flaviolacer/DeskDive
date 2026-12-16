@@ -76,6 +76,8 @@ extern "C" fn dd_settings_closed() {
 #[derive(serde::Deserialize)]
 struct Profile {
     #[serde(default)]
+    max_steps: String,
+    #[serde(default)]
     effort: String,
     adapter: String,
     model: String,
@@ -89,7 +91,14 @@ fn build(p: Profile, key: Option<&str>) -> Option<Selection> {
         if key.is_some() || !p.endpoint.is_empty() {
             return None;
         }
-        let cli = brain::cli::Cli::new(kind, &p.model, &p.effort).ok()?;
+        let mut cli = brain::cli::Cli::new(kind, &p.model, &p.effort).ok()?;
+        cli.max_steps = match p.max_steps.as_str() {
+            "8" => 8,
+            "" | "16" => 16,
+            "24" => 24,
+            "32" => 32,
+            _ => return None,
+        };
         return Some(Selection {
             cli: Some(p.adapter.clone()),
             brain: Arc::new(cli),
@@ -160,6 +169,13 @@ unsafe extern "C" fn dd_settings_apply(
         REDRAW.store(true, Release);
     }
     true
+}
+pub(crate) fn uses_cli() -> bool {
+    ACTIVE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|s| s.cli.is_some())
 }
 pub(crate) fn configured() -> bool {
     DEFAULT.load(Acquire) || ACTIVE.lock().unwrap().is_some()
@@ -236,6 +252,7 @@ mod tests {
     use super::*;
     fn profile(endpoint: &str) -> Profile {
         Profile {
+            max_steps: String::new(),
             effort: String::new(),
             endpoint: endpoint.into(),
             adapter: "openai-compat".into(),

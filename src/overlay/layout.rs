@@ -59,9 +59,15 @@ impl PillLayout {
         if enabled
             && matches!(
                 scene.pill,
-                PillState::Running | PillState::Paused | PillState::Ready | PillState::Listening
+                PillState::Running
+                    | PillState::Paused
+                    | PillState::Ready
+                    | PillState::Listening
+                    | PillState::Editing
             )
             && let Some(info) = crate::settings::feedback::current()
+            && (scene.pill != PillState::Editing
+                || info.stage == crate::settings::feedback::Stage::Question)
         {
             return layout.with_feedback(info);
         }
@@ -70,11 +76,7 @@ impl PillLayout {
 
     #[cfg(target_os = "macos")]
     fn with_feedback(mut self, info: crate::settings::feedback::Feedback) -> Self {
-        self.bounds.height += if info.stage == crate::settings::feedback::Stage::Reply {
-            46
-        } else {
-            30
-        };
+        self.bounds.height += info.height(self.bounds.width);
         self.feedback = Some(info);
         self
     }

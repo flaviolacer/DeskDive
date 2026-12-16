@@ -64,6 +64,38 @@ impl Owner {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    async fn request_handoff(&mut self, kind: Handoff, message: String) {
+        if !self.bar_turn || self.status.state != Running || self.dialogue.is_none() {
+            let _ = self.interrupt(Paused).await;
+            return;
+        }
+        // Leave annotations up. Block capture and desktop work while the user
+        // controls the screen. Only an explicit HUD reply can resume this stream.
+        self.speech = None;
+        self.bar_goal = None;
+        self.handoff = Some(kind);
+        self.status.state = Paused;
+        use crate::settings::feedback::{self, Stage};
+        match kind {
+            Handoff::Question => feedback::show(Stage::Question, &message),
+            Handoff::Manual => feedback::show(Stage::Waiting, &message),
+        }
+        if self.desktop.release_all_inputs().await.is_err() || self.present().await.is_err() {
+            let _ = self.interrupt(Paused).await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn continue_bar(&mut self, answer: String) {
+        self.handoff = None;
+        self.status.state = Running;
+        self.shapes.clear();
+        self.status.scene_revision += 1;
+        self.last_escape = None;
+        self.prepare_brain(BrainInput::Text(answer), None);
+    }
+
     fn prepare_brain(&mut self, input: BrainInput, reply: Option<Reply<()>>) {
         let mut work = self.work();
         let request = self.config.capture.clone();
@@ -74,8 +106,16 @@ impl Owner {
                 && let BrainInput::Text(ref mut text) = input
             {
                 crate::settings::feedback::working("Capturing the current screen…");
-                crate::settings::begin(&self.status.session_id, self.status.generation_id, text);
-                crate::settings::prepare(text, &mut request);
+                if self.dialogue.is_some() {
+                    request = self.capture_request.clone();
+                } else {
+                    crate::settings::begin(
+                        &self.status.session_id,
+                        self.status.generation_id,
+                        text,
+                    );
+                    crate::settings::prepare(text, &mut request);
+                }
             }
             (input, request)
         };
@@ -121,6 +161,17 @@ impl Owner {
             });
         }
         let ctx = self.context();
+        #[cfg(target_os = "macos")]
+        let ctx = if self.bar_turn && crate::settings::uses_cli() {
+            // One bounded session includes human response time. Individual
+            // CLI processes have their own shorter deadline.
+            Ctx {
+                deadline: Instant::now() + Duration::from_secs(900),
+                ..ctx
+            }
+        } else {
+            ctx
+        };
         let token = ctx.cancellation_token.clone();
         let deadline = ctx.deadline;
         let brain = &self.models.brain;
@@ -175,6 +226,37 @@ impl Owner {
 
     pub(super) async fn brain_event(&mut self, event: Option<Result<BrainEvent, ModelError>>) {
         match event {
+            #[cfg(target_os = "macos")]
+            Some(Ok(BrainEvent::AskUser(message))) => {
+                self.request_handoff(Handoff::Question, message).await
+            }
+            #[cfg(target_os = "macos")]
+            Some(Ok(BrainEvent::WaitForUser(message))) => {
+                self.request_handoff(Handoff::Manual, message).await
+            }
+            #[cfg(target_os = "macos")]
+            Some(Ok(BrainEvent::TaskResult { completed, message })) => {
+                if self.bar_turn {
+                    use crate::settings::feedback::{self, Stage};
+                    self.bar_turn = false;
+                    crate::settings::history::answer(&message);
+                    crate::settings::history::finish(if completed { "Answered" } else { "Failed" });
+                    feedback::show(
+                        if completed {
+                            Stage::Completed
+                        } else {
+                            Stage::Failed
+                        },
+                        &message,
+                    );
+                }
+                let _ = self.events.send(SessionEvent::Text(message));
+                self.retire_generation();
+                self.shapes.clear();
+                self.status.state = Ready;
+                self.listen();
+                let _ = self.present().await;
+            }
             Some(Ok(BrainEvent::Update { envelope, update })) => {
                 let command_id = (!matches!(update, Update::Begin(_) | Update::Delta(_)))
                     .then(|| envelope.command_id.clone());
@@ -196,6 +278,7 @@ impl Owner {
             Some(Ok(BrainEvent::Finished)) | None => {
                 #[cfg(target_os = "macos")]
                 if self.bar_turn {
+                    self.shapes.clear();
                     use crate::settings::feedback::{self, Stage};
                     self.bar_turn = false;
                     if feedback::current()

@@ -158,7 +158,7 @@ impl Renderer {
             Some(b.height as f32),
         );
         buffer.set_wrap(if reply { Wrap::WordOrGlyph } else { Wrap::None });
-        let limit = EllipsizeHeightLimit::Lines(if reply { 2 } else { 1 });
+        let limit = EllipsizeHeightLimit::Lines(if reply { (b.height / 18) as _ } else { 1 });
         if !scrolling {
             buffer.set_ellipsize(if editing {
                 Ellipsize::Start(limit)
@@ -398,7 +398,13 @@ impl Renderer {
                     #[cfg(target_os = "macos")]
                     PillState::Editing if layout.settings.is_some() => "Editing",
                     #[cfg(target_os = "macos")]
-                    PillState::Paused if layout.settings.is_some() => "Paused",
+                    PillState::Paused if layout.settings.is_some() => {
+                        match layout.feedback.as_ref().map(|f| f.stage) {
+                            Some(crate::settings::feedback::Stage::Question) => "Question",
+                            Some(crate::settings::feedback::Stage::Waiting) => "Waiting",
+                            _ => "Paused",
+                        }
+                    }
                     _ => state.status(),
                 },
                 INK,
@@ -415,7 +421,15 @@ impl Renderer {
                 stroke(&mut p, &bg, ACCENT, 1.5);
             }
             #[cfg(target_os = "macos")]
-            let hint = crate::settings::hint();
+            let hint = match layout.feedback.as_ref().map(|f| f.stage) {
+                Some(crate::settings::feedback::Stage::Question) => {
+                    Some("Click to answer. Never enter secrets.".to_owned())
+                }
+                Some(crate::settings::feedback::Stage::Waiting) => {
+                    Some("Press Play when ready to share the screen".to_owned())
+                }
+                _ => crate::settings::hint(),
+            };
             #[cfg(not(target_os = "macos"))]
             let hint: Option<String> = None;
             let (text, color) = if command.is_empty()
@@ -504,13 +518,18 @@ impl Renderer {
         if let Some(info) = &layout.feedback {
             use crate::settings::feedback::Stage;
             let (label, color) = match info.stage {
+                Stage::Question => ("Prompt", Color::rgb(110, 208, 245)),
+                Stage::Waiting => ("Manual", Color::rgb(255, 190, 90)),
+                Stage::Completed => ("Done", Color::rgb(122, 218, 164)),
+                Stage::Failed => ("Failed", Color::rgb(255, 127, 112)),
                 Stage::Working => ("Working", Color::rgb(110, 208, 245)),
                 Stage::Reply => ("Reply", Color::rgb(122, 218, 164)),
                 Stage::Error => ("Error", Color::rgb(255, 127, 112)),
                 Stage::Paused => ("Paused", Color::rgb(255, 190, 90)),
             };
-            let reply = info.stage == Stage::Reply;
-            let y = b.height as i32 - if reply { 46 } else { 30 };
+            let reply = info.stage.multiline();
+            let height = info.height(b.width);
+            let y = b.height as i32 - height as i32;
             let row = Rect {
                 x: 20,
                 y,
@@ -548,7 +567,7 @@ impl Renderer {
                     x: 90,
                     y,
                     width: b.width.saturating_sub(108 + elapsed),
-                    height: if reply { 36 } else { 18 },
+                    height: if reply { height - 10 } else { 18 },
                 },
                 &info.text,
                 INK,
