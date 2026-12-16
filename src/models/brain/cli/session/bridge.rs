@@ -266,7 +266,7 @@ async fn serve(listener: UnixListener, tools: Vec<Value>, tx: mpsc::Sender<Call>
         let result = match v["method"].as_str()? {
             "tools/list" => Ok(json!({"tools":tools})),
             "tools/call" => {
-                if seen.len() >= 128 || !seen.insert(id.clone()) {
+                if id.as_str().is_some_and(|s| s.len() > 128) || !seen.insert(id.clone()) {
                     diagnostics::rejection("unknown", "duplicate_request", 0);
                     Err(
                         json!({"code":-32602,"message":"Duplicate or invalid action. Supply exactly one operation."}),

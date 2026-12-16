@@ -450,7 +450,6 @@ mod tests {
             bundled: false,
             model: String::new(),
             effort: String::new(),
-            max_steps: 4,
         }
     }
 

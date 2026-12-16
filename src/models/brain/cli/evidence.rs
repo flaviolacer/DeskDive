@@ -6,7 +6,6 @@ use crate::desktop::{NormPoint, Rect};
 #[derive(Default)]
 pub(super) struct Evidence {
     pub view: Value,
-    pub remaining: usize,
     pub capture: Option<Rect>,
     pub window: Option<Rect>,
     pub guide: bool,
@@ -151,7 +150,7 @@ impl Evidence {
         } else {
             vec![]
         };
-        let data = json!({"context":context, "remainingSteps":self.remaining, "window":self.view, "visibleLines":lines,
+        let data = json!({"context":context, "window":self.view, "visibleLines":lines,
             "guideOnScreen":self.guide, "proposal":{"tool":proposal.tool,"message":proposal.text}});
         let choices = match proposal.tool.as_str() {
             "ask_user" => &["clarification", "reject"][..],

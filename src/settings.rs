@@ -76,8 +76,6 @@ extern "C" fn dd_settings_closed() {
 #[derive(serde::Deserialize)]
 struct Profile {
     #[serde(default)]
-    max_steps: String,
-    #[serde(default)]
     effort: String,
     adapter: String,
     model: String,
@@ -91,14 +89,8 @@ fn build(p: Profile, key: Option<&str>) -> Option<Selection> {
         if key.is_some() || !p.endpoint.is_empty() {
             return None;
         }
-        let mut cli = brain::cli::Cli::new(kind, &p.model, &p.effort).ok()?;
-        cli.max_steps = match p.max_steps.as_str() {
-            "8" => 8,
-            "" | "16" => 16,
-            "24" => 24,
-            "32" => 32,
-            _ => return None,
-        };
+        // Legacy max_steps is deliberately ignored when restoring a profile.
+        let cli = brain::cli::Cli::new(kind, &p.model, &p.effort).ok()?;
         return Some(Selection {
             cli: Some(p.adapter.clone()),
             brain: Arc::new(cli),
@@ -211,7 +203,6 @@ pub(crate) fn error_hint(error: &crate::models::ModelError) -> &'static str {
         Protocol(reason) => match reason.as_str() {
             "MCP correction limit" => "Repeated invalid MCP actions · check Diagnostics",
             "Invalid CLI reply" => "Invalid CLI reply",
-            "CLI action limit reached" => "CLI action limit reached",
             "Action ran · capture failed" => "Action ran · capture failed",
             "Target not found" => "Target not found",
             "Desktop action failed" => "Desktop action failed",
@@ -221,6 +212,19 @@ pub(crate) fn error_hint(error: &crate::models::ModelError) -> &'static str {
             "Invalid desktop action" | "Malformed model event" => "Invalid action from model",
             _ => "Invalid model reply",
         },
+    }
+}
+
+pub(crate) fn progress_question() -> &'static str {
+    if ACTIVE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|s| s.language == "pt")
+    {
+        "Não consegui confirmar o avanço. O que devo verificar ou mudar agora? Não inclua senhas nem códigos."
+    } else {
+        "I couldn't verify progress. What should I check or change next? Leave out passwords and codes."
     }
 }
 
@@ -255,7 +259,6 @@ mod tests {
     use super::*;
     fn profile(endpoint: &str) -> Profile {
         Profile {
-            max_steps: String::new(),
             effort: String::new(),
             endpoint: endpoint.into(),
             adapter: "openai-compat".into(),
