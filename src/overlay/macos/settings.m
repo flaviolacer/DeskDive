@@ -361,8 +361,8 @@ static DDSettings *controller;
         [self updateEffort];
         if (same && [self.saved[@"effort"] length]) [self.effort selectItemWithTitle:self.saved[@"effort"]];
         self.privacy.stringValue = [p[1] isEqual:@"dsh"] ?
-            @"DSH receives commands and text recognized on screen by macOS. Test Connection sends a short prompt without screen data and may use quota." :
-            @"The CLI receives commands and screenshots and can send them to its model provider. Test Connection sends a short prompt without screen data and may use quota.";
+            @"DSH may share commands, app names, window IDs and screen text with its provider. Test Connection sends only a test prompt and may use quota." :
+            @"The CLI may share commands, app names, window IDs and screenshots with its provider. Test Connection sends only a test prompt and may use quota.";
         [self message:ready ? @"Test this model before saving." : @"CLI unavailable or checking credentials." error:!ready];
         return;
     }

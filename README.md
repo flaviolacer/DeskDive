@@ -145,13 +145,17 @@ again on startup and before each command. The CLI manages authentication.
 
 For a simple switch such as “Focus Notes”, the command bar can finish on
 local confirmation. For “Focus Notes and read the heading”, the CLI can
-request a fresh view after focusing a named running app. Each decision uses
-the original task, previous action results and the newest observation.
+select a running app by its role, even when the request omits its name.
+Each decision uses the original task, previous action results and the
+newest observation. This context lasts for one command. The bar has no
+searchable command history.
 A task allows up to eight actions and a final answer within the session
 deadline. Switching apps manually can interrupt the sequence. Enter and
 multiline input from the macOS command bar require local confirmation.
 
-Local CLIs may send data to remote services. Codex and Claude receive
+Local CLIs may send data to remote services. During a task they receive
+running app names and the active window's app and ID when available.
+Test Connection omits this information. Codex and Claude receive
 screenshots. For DSH, macOS Vision extracts text and positions locally
 and sends those instead. Screen text can contain sensitive information.
 To run the optional Codex integration test with synthetic pixels, use

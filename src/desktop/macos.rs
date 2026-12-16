@@ -13,6 +13,16 @@ use core_graphics::{
 };
 use std::sync::{Mutex, RwLock};
 
+pub(crate) fn running_apps() -> Vec<String> {
+    unsafe extern "C" {
+        fn dd_running_apps(buffer: *mut u8, capacity: usize) -> usize;
+    }
+    let mut bytes = vec![0; 32768];
+    // The native function returns zero if the JSON does not fit.
+    let len = unsafe { dd_running_apps(bytes.as_mut_ptr(), bytes.len()) };
+    serde_json::from_slice(&bytes[..len]).unwrap_or_default()
+}
+
 mod monitor;
 pub(crate) mod objc;
 mod screen;
