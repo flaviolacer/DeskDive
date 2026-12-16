@@ -59,6 +59,7 @@ pub(crate) struct Cli {
     binary: PathBuf,
     bundled: bool,
     model: String,
+    effort: String,
 }
 fn executable(path: &Path) -> bool {
     path.is_absolute()
@@ -122,13 +123,20 @@ async fn run(mut cmd: Command, stdin: Vec<u8>) -> Result<String> {
 }
 
 impl Cli {
-    pub fn new(kind: Kind, model: &str) -> Result<Self> {
+    pub fn new(kind: Kind, model: &str, effort: &str) -> Result<Self> {
         let model = if model == "CLI default" {
             ""
         } else {
             model.trim()
         };
-        if model.len() > 128
+        let valid = match effort {
+            "" => true,
+            "low" | "medium" | "high" | "xhigh" | "max" => kind != Kind::Dsh,
+            "minimal" | "none" | "ultra" => kind == Kind::Codex,
+            _ => false,
+        };
+        if !valid
+            || model.len() > 128
             || model.starts_with('-')
             || !model
                 .bytes()
@@ -142,6 +150,7 @@ impl Cli {
             binary,
             bundled,
             model: model.into(),
+            effort: effort.into(),
         })
     }
     fn command(&self, dir: &Path) -> Command {
@@ -263,6 +272,10 @@ impl Cli {
                 if !self.model.is_empty() {
                     cmd.args(["--model", &self.model]);
                 }
+                if !self.effort.is_empty() {
+                    cmd.arg("-c")
+                        .arg(format!("model_reasoning_effort={:?}", self.effort));
+                }
                 if let Some(jpeg) = screen {
                     std::fs::write(
                         dir.join("screen.jpg"),
@@ -289,6 +302,9 @@ impl Cli {
                 ]);
                 if !self.model.is_empty() {
                     cmd.args(["--model", &self.model]);
+                }
+                if !self.effort.is_empty() {
+                    cmd.args(["--effort", &self.effort]);
                 }
                 let mut content = vec![json!({"type":"text","text":prompt})];
                 if let Some(jpeg) = screen {
@@ -487,8 +503,13 @@ impl Brain for Cli {
 // Called on a background queue. Detection checks local availability only.
 // Test Connection performs one explicit, screen-free request.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn dd_cli_check(adapter: *const c_char, model: *const c_char, test: bool) -> i32 {
-    if adapter.is_null() || model.is_null() {
+unsafe extern "C" fn dd_cli_check(
+    adapter: *const c_char,
+    model: *const c_char,
+    effort: *const c_char,
+    test: bool,
+) -> i32 {
+    if adapter.is_null() || model.is_null() || effort.is_null() {
         return 0;
     }
     let name = unsafe { CStr::from_ptr(adapter) }.to_string_lossy();
@@ -496,7 +517,8 @@ unsafe extern "C" fn dd_cli_check(adapter: *const c_char, model: *const c_char, 
     let Some(kind) = Kind::parse(&name) else {
         return 0;
     };
-    let Ok(cli) = Cli::new(kind, &model) else {
+    let effort = unsafe { CStr::from_ptr(effort) }.to_string_lossy();
+    let Ok(cli) = Cli::new(kind, &model, &effort) else {
         return 0;
     };
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -579,7 +601,11 @@ mod tests {
             binary: binary.clone(),
             bundled: false,
             model: String::new(),
+            effort: String::new(),
         };
+        assert!(Cli::new(Kind::Claude, "sonnet", "ultra").is_err());
+        assert!(Cli::new(Kind::Dsh, "deepseek-flash", "low").is_err());
+        cli.effort = "high".into();
         install(r#"echo '{"loggedIn":false}'"#);
         assert_eq!(cli.status().await, 1);
         let input = futures::stream::iter([BrainInput::Text("hello".into())]).boxed();
@@ -587,7 +613,7 @@ mod tests {
         install(
             r#"
 if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit; fi
-case "$*" in *--strict-mcp-config*stream-json*) ;; *) exit 1;; esac
+case "$*" in *--strict-mcp-config*stream-json*--effort*high*) ;; *) exit 1;; esac
 grep -q 'image/jpeg'
 printf '%s\n' '{"type":"result","is_error":false,"result":"{\"tool\":\"done\",\"arguments\":\"{}\",\"text\":\"OK\"}"}'
 "#,
@@ -598,6 +624,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"{\"tool\":\"done\",\"
             "OK"
         );
         cli.kind = Kind::Dsh;
+        cli.effort.clear();
         install(
             r#"
 case "$*" in *headless*read-only*never*) ;; *) exit 1;; esac
@@ -612,7 +639,7 @@ echo '{"tool":"done","arguments":"{}","text":"OK"}'
     #[tokio::test]
     #[ignore = "Uses Codex login and sends only synthetic pixels"]
     async fn codex_synthetic() {
-        let cli = Cli::new(Kind::Codex, "CLI default").unwrap();
+        let cli = Cli::new(Kind::Codex, "CLI default", "low").unwrap();
         assert_eq!(cli.status().await, 2);
         let mut o = FakeDesktop::new()
             .observe(CaptureRequest::default())

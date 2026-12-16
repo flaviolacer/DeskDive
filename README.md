@@ -129,7 +129,13 @@ a signed-in CLI. DSH requires headless support and a `DEEPSEEK_API_KEY`
 in the DeskDive process environment. If there is no standalone `dsh`,
 DeskDive also checks the CLI bundled with DSH Desktop in /Applications.
 
-Select **CLI default** or enter a model ID. **Test Connection** sends a
+Use **CLI Setup** to open Terminal and run `claude auth login` or
+`codex login`, then choose **Refresh status** after browser sign-in.
+Select **CLI default**, choose a suggested model or enter a model ID.
+For Codex, model suggestions and effort levels come from the local model
+cache when available. Claude Code also supports **Effort**. DSH uses its
+default effort. Changing model or effort requires another test.
+ **Test Connection** sends a
 short prompt without a screenshot and may use quota. **Save** requires a
 successful test for the selected CLI and model. DeskDive checks credentials
 again on startup and before each command. The CLI manages authentication.

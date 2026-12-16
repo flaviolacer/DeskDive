@@ -3,7 +3,7 @@
 
 extern bool dd_settings_apply(const char *, const char *, bool);
 extern void dd_settings_closed(void);
-extern int dd_cli_check(const char *, const char *, bool);
+extern int dd_cli_check(const char *, const char *, const char *, bool);
 static BOOL isCLI(NSString *adapter) {
     return [@[@"codex-cli",@"claude-code",@"dsh"] containsObject:adapter ?: @""];
 }
@@ -67,7 +67,7 @@ bool dd_settings_restore(void) {
         NSDictionary *d = readProfile();
         if (!d.count) return d != nil;
         if (isCLI(d[@"adapter"])) {
-            if (![d[@"tested"] isEqual:@"yes"] || dd_cli_check([d[@"adapter"] UTF8String], [d[@"model"] UTF8String], false) != 2) return false;
+            if (![d[@"tested"] isEqual:@"yes"] || dd_cli_check([d[@"adapter"] UTF8String], [d[@"model"] UTF8String], [d[@"effort"] ?: @"" UTF8String], false) != 2) return false;
             return dd_settings_apply(json(d).UTF8String, NULL, true);
         }
         NSString *key = lookup(d);
@@ -112,7 +112,11 @@ static NSArray *providers(void) {
 @property(strong) NSTextField *endpoint, *feedback, *privacy;
 @property(strong) NSSecureTextField *key;
 @property(strong) NSButton *test, *saveButton;
-@property(copy) NSString *verifiedModel;
+@property(copy) NSString *verifiedModel, *verifiedEffort;
+@property(strong) NSPopUpButton *effort;
+@property(strong) NSTextField *endpointLabel;
+@property(strong) NSDictionary *levels;
+@property BOOL pendingLogin;
 @property NSUInteger attempt;
 @property(strong) NSDictionary *saved;
 @property(strong) NSURLSessionDataTask *task;
@@ -128,12 +132,57 @@ static DDSettings *controller;
     [self add:v x:26 y:y w:488 h:20];
     return v;
 }
-- (void)row:(NSString *)text field:(NSControl *)v y:(CGFloat)y {
+- (NSTextField *)row:(NSString *)text field:(NSControl *)v y:(CGFloat)y {
     NSTextField *label = [self label:text y:y+2];
     label.frame = NSMakeRect(26,y+2,120,20);
     v.accessibilityLabel = text;
     [self add:v x:155 y:y w:355 h:26];
+    return label;
 }
+- (void)refreshCLI:(id)sender {
+    for (NSInteger i = 0; i < self.provider.numberOfItems; i++) {
+        NSArray *p = providers()[i];
+        if (!isCLI(p[1])) continue;
+        NSMenuItem *item = [self.provider itemAtIndex:i];
+        if (!item.enabled) item.title = [p[0] stringByAppendingString:@" — Checking…"];
+        NSPanel *panel = self.panel;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+            int result = dd_cli_check([p[1] UTF8String], "CLI default", "", false);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.panel != panel) return;
+                item.title = [NSString stringWithFormat:@"%@ — %@",p[0],cliState(result)];
+                item.enabled = result == 2;
+                if (self.provider.selectedItem == item && !item.enabled) [self changed:nil];
+                else if (self.provider.selectedItem == item && !self.model.enabled) [self changed:nil];
+            });
+        });
+    }
+}
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    if (self.pendingLogin && notification.object == self.panel) {
+        self.pendingLogin = NO;
+        [self refreshCLI:nil];
+    }
+}
+- (void)login:(NSMenuItem *)sender {
+    NSString *command = sender.representedObject;
+    [self message:[NSString stringWithFormat:@"Run %@ in Terminal, then choose CLI Setup → Refresh status.", command] error:NO];
+    self.pendingLogin = YES;
+    [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:@"/System/Applications/Utilities/Terminal.app"]];
+
+}
+- (void)updateEffort {
+    NSString *adapter = providers()[self.provider.indexOfSelectedItem][1];
+    NSArray *standard = @[@"low",@"medium",@"high",@"xhigh",@"max"];
+    NSArray *choices = @[];
+    if ([adapter isEqual:@"claude-code"]) choices = standard;
+    if ([adapter isEqual:@"codex-cli"]) choices = self.levels[self.model.stringValue] ?: standard;
+    [self.effort removeAllItems];
+    [self.effort addItemWithTitle:@"CLI default"];
+    [self.effort addItemsWithTitles:choices];
+    self.effort.enabled = choices.count > 0 && self.model.enabled;
+}
+- (void)effortChanged:(id)sender { [self resetTest]; }
 - (void)show {
     if (self.panel.visible) { [self.panel makeKeyAndOrderFront:nil]; return; }
     self.saved = readProfile();
@@ -155,18 +204,7 @@ static DDSettings *controller;
     for (NSArray *p in providers()) {
         [self.provider addItemWithTitle:p[0]];
         if (!isCLI(p[1])) continue;
-        NSMenuItem *item = self.provider.lastItem;
-        item.enabled = NO;
-        NSPanel *panel = self.panel;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
-            int result = dd_cli_check([p[1] UTF8String], "CLI default", false);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (self.panel != panel) return;
-                item.title = [NSString stringWithFormat:@"%@ — %@",p[0],cliState(result)];
-                item.enabled = result == 2;
-                if (self.provider.selectedItem == item) [self changed:nil];
-            });
-        });
+        self.provider.lastItem.enabled = NO;
     }
     if (self.saved[@"provider"]) [self.provider selectItemWithTitle:self.saved[@"provider"]];
     if (self.provider.indexOfSelectedItem < 0) [self.provider selectItemAtIndex:0];
@@ -181,7 +219,27 @@ static DDSettings *controller;
     self.endpoint = [NSTextField new];
     self.endpoint.placeholderString = @"https://host.example/v1";
     self.endpoint.delegate = self;
-    [self row:@"Endpoint" field:self.endpoint y:317];
+    self.endpointLabel = [self row:@"Endpoint" field:self.endpoint y:317];
+    self.effort = [NSPopUpButton new];
+    self.effort.accessibilityLabel = @"Reasoning effort";
+    self.effort.target = self;
+    self.effort.action = @selector(effortChanged:);
+    [self add:self.effort x:155 y:317 w:355 h:26];
+    NSString *home = NSProcessInfo.processInfo.environment[@"CODEX_HOME"] ?: [NSHomeDirectory() stringByAppendingPathComponent:@".codex"];
+    NSData *cache = [NSData dataWithContentsOfFile:[home stringByAppendingPathComponent:@"models_cache.json"]];
+    id catalog = cache ? [NSJSONSerialization JSONObjectWithData:cache options:0 error:nil] : nil;
+    NSMutableDictionary *levels = [NSMutableDictionary dictionary];
+    id entries = [catalog isKindOfClass:NSDictionary.class] ? catalog[@"models"] : nil;
+    if ([entries isKindOfClass:NSArray.class]) for (id entry in entries) {
+        if (![entry isKindOfClass:NSDictionary.class] || ![entry[@"slug"] isKindOfClass:NSString.class] ||
+            ![entry[@"supported_reasoning_levels"] isKindOfClass:NSArray.class] || [entry[@"visibility"] isEqual:@"hide"]) continue;
+        NSMutableArray *values = [NSMutableArray array];
+        for (id level in entry[@"supported_reasoning_levels"]) {
+            if ([level isKindOfClass:NSDictionary.class] && [@[@"none",@"minimal",@"low",@"medium",@"high",@"xhigh",@"max",@"ultra"] containsObject:level[@"effort"] ?: @""]) [values addObject:level[@"effort"]];
+        }
+        levels[entry[@"slug"]] = values;
+    }
+    self.levels = levels;
     self.key = [NSSecureTextField new];
     self.key.delegate = self;
     [self row:@"API key" field:self.key y:274];
@@ -214,6 +272,15 @@ static DDSettings *controller;
     self.feedback.lineBreakMode = NSLineBreakByTruncatingTail;
     self.test = [NSButton buttonWithTitle:@"Test Connection" target:self action:@selector(check:)];
     [self add:self.test x:20 y:23 w:153 h:34];
+    NSPopUpButton *setup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:YES];
+    [setup addItemWithTitle:@"CLI Setup"];
+    for (NSArray *pair in @[@[@"Open Terminal for Claude Code · claude auth login",@"claude auth login"],@[@"Open Terminal for Codex · codex login",@"codex login"],@[@"Refresh status",@""]]) {
+        [setup addItemWithTitle:pair[0]];
+        setup.lastItem.target = self;
+        setup.lastItem.representedObject = pair[1];
+        setup.lastItem.action = [pair[1] length] ? @selector(login:) : @selector(refreshCLI:);
+    }
+    [self add:setup x:174 y:26 w:124 h:27];
     NSButton *cancel = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(cancel:)];
     cancel.keyEquivalent = @"\e";
     [self add:cancel x:302 y:23 w:104 h:34];
@@ -222,6 +289,7 @@ static DDSettings *controller;
     save.keyEquivalent = @"\r";
     [self add:save x:408 y:23 w:108 h:34];
     [self changed:nil];
+    [self refreshCLI:nil];
     if (!self.saved) [self message:@"Cannot load profile. Save to replace the invalid file." error:YES];
     [self.panel center];
     [NSApp activateIgnoringOtherApps:YES];
@@ -253,10 +321,14 @@ static DDSettings *controller;
     self.test.enabled = self.provider.indexOfSelectedItem > 0;
 }
 - (void)comboBoxSelectionDidChange:(NSNotification *)note {
-    if ([self cliSelected]) [self resetTest];
+    if ([self cliSelected]) {
+        [self resetTest];
+        dispatch_async(dispatch_get_main_queue(), ^{ [self updateEffort]; });
+    }
 }
 - (void)controlTextDidChange:(NSNotification *)notification {
     [self resetTest];
+    if (notification.object == self.model && [self cliSelected]) [self updateEffort];
     if (notification.object == self.endpoint) {
         self.key.stringValue = @"";
         self.key.placeholderString = @"Optional · saved in Keychain";
@@ -273,6 +345,10 @@ static DDSettings *controller;
     self.endpoint.stringValue = same && i == 6 ? self.saved[@"endpoint"] : p[2];
     [self.model removeAllItems];
     [self.model addItemsWithObjectValues:p[3]];
+    if ([p[1] isEqual:@"codex-cli"]) [self.model addItemsWithObjectValues:[self.levels.allKeys sortedArrayUsingSelector:@selector(compare:)]];
+    self.endpoint.hidden = isCLI(p[1]);
+    self.effort.hidden = !self.endpoint.hidden;
+    self.endpointLabel.stringValue = self.endpoint.hidden ? @"Effort" : @"Endpoint";
     self.model.stringValue = same ? self.saved[@"model"] : [p[3] firstObject] ?: @"";
     self.key.stringValue = @"";
     if (isCLI(p[1])) {
@@ -282,6 +358,8 @@ static DDSettings *controller;
         self.endpoint.placeholderString = @"Managed by the local CLI";
         self.key.placeholderString = @"Uses CLI credentials";
         self.test.enabled = self.model.enabled = ready;
+        [self updateEffort];
+        if (same && [self.saved[@"effort"] length]) [self.effort selectItemWithTitle:self.saved[@"effort"]];
         self.privacy.stringValue = [p[1] isEqual:@"dsh"] ?
             @"DSH receives commands and text recognized on screen by macOS. Test Connection sends a short prompt without screen data and may use quota." :
             @"The CLI receives commands and screenshots and can send them to its model provider. Test Connection sends a short prompt without screen data and may use quota.";
@@ -303,7 +381,7 @@ static DDSettings *controller;
         if (!self.provider.selectedItem.enabled) return nil;
         return @{@"provider":p[0], @"adapter":p[1], @"endpoint":@"", @"keychain":@"no",
             @"model":self.model.stringValue, @"monitor":self.display.selectedItem.representedObject ?: @"",
-            @"language":@[@"",@"pt",@"en"][self.language.indexOfSelectedItem], @"tested":@"yes"};
+            @"language":@[@"",@"pt",@"en"][self.language.indexOfSelectedItem], @"tested":@"yes", @"effort":self.effort.indexOfSelectedItem > 0 ? self.effort.titleOfSelectedItem : @""};
     }
     NSString *endpoint = self.endpoint.stringValue;
     while ([endpoint hasSuffix:@"/"]) endpoint = [endpoint substringToIndex:endpoint.length-1];
@@ -341,7 +419,7 @@ static DDSettings *controller;
     NSString *key = nil;
     if (d.count) {
         if (![d[@"model"] length]) { [self message:@"Choose or enter a model ID." error:YES]; return; }
-        if (isCLI(d[@"adapter"]) && ![d[@"model"] isEqual:self.verifiedModel]) {
+        if (isCLI(d[@"adapter"]) && (![d[@"model"] isEqual:self.verifiedModel] || ![d[@"effort"] isEqual:self.verifiedEffort])) {
             [self message:@"Test this model before saving." error:YES]; return;
         }
         key = isCLI(d[@"adapter"]) ? @"" : [self credential:d];
@@ -379,12 +457,13 @@ static DDSettings *controller;
         self.test.enabled = NO;
         [self message:@"Testing CLI without a screenshot…" error:NO];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-            int result = dd_cli_check([d[@"adapter"] UTF8String], [d[@"model"] UTF8String], true);
+            int result = dd_cli_check([d[@"adapter"] UTF8String], [d[@"model"] UTF8String], [d[@"effort"] UTF8String], true);
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (request != self.attempt || ![self.model.stringValue isEqual:d[@"model"]]) return;
                 self.test.enabled = YES;
                 if (result == 4) {
                     self.verifiedModel = d[@"model"];
+                    self.verifiedEffort = d[@"effort"];
                     self.saveButton.enabled = YES;
                 }
                 [self message:cliState(result) error:result != 4];

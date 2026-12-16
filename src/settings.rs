@@ -66,6 +66,8 @@ extern "C" fn dd_settings_closed() {
 
 #[derive(serde::Deserialize)]
 struct Profile {
+    #[serde(default)]
+    effort: String,
     adapter: String,
     model: String,
     endpoint: String,
@@ -78,7 +80,7 @@ fn build(p: Profile, key: Option<&str>) -> Option<Selection> {
         if key.is_some() || !p.endpoint.is_empty() {
             return None;
         }
-        let cli = brain::cli::Cli::new(kind, &p.model).ok()?;
+        let cli = brain::cli::Cli::new(kind, &p.model, &p.effort).ok()?;
         return Some(Selection {
             brain: Arc::new(cli),
             model: if p.model == "CLI default" {
@@ -192,6 +194,7 @@ mod tests {
     use super::*;
     fn profile(endpoint: &str) -> Profile {
         Profile {
+            effort: String::new(),
             endpoint: endpoint.into(),
             adapter: "openai-compat".into(),
             model: "test".into(),
