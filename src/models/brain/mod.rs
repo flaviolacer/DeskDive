@@ -1,6 +1,8 @@
 //! Provider clients speak the same streaming event contract to control.
 mod anthropic;
 mod chat;
+#[cfg(target_os = "macos")]
+pub(crate) mod cli;
 mod deepseek;
 mod echo;
 pub(super) mod gemini_live;

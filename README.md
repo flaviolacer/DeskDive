@@ -120,6 +120,26 @@ HTTP for local servers or HTTPS elsewhere. Metadata is saved to
 choosing Default leaves existing items in Keychain. Use Keychain Access to
 remove keys you no longer need.
 
+#### Local CLI providers on macOS
+
+Open the gear to check **Codex CLI**, **Claude Code** and **DSH** again.
+DeskDive looks for executables in common installation directories and on
+its PATH. Unavailable providers stay disabled. Codex and Claude require
+a signed-in CLI. DSH requires headless support and a `DEEPSEEK_API_KEY`
+in the DeskDive process environment. If there is no standalone `dsh`,
+DeskDive also checks the CLI bundled with DSH Desktop in /Applications.
+
+Select **CLI default** or enter a model ID. **Test Connection** sends a
+short prompt without a screenshot and may use quota. **Save** requires a
+successful test for the selected CLI and model. DeskDive checks credentials
+again on startup and before each command. The CLI manages authentication.
+
+Local CLIs may send data to remote services. Codex and Claude receive
+screenshots. For DSH, macOS Vision extracts text and positions locally
+and sends those instead. Screen text can contain sensitive information.
+To run the optional Codex integration test with synthetic pixels, use
+`cargo test --locked --lib codex_synthetic -- --ignored`.
+
 ### Run and connect
 
 1. Save API keys locally outside git, or point [`deskdive.example.toml`](deskdive.example.toml) at Ollama or any OpenAI-compatible endpoint:

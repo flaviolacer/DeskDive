@@ -32,7 +32,11 @@ unsafe extern "C" {
 
 pub fn enable(default: bool) {
     ENABLED.store(true, Release);
-    if unsafe { dd_settings_restore() } {
+    // Startup may probe a saved CLI using its own bounded async runtime.
+    if std::thread::spawn(|| unsafe { dd_settings_restore() })
+        .join()
+        .unwrap_or(false)
+    {
         DEFAULT.store(default, Release);
     } else {
         notice("Check Brain settings");
@@ -70,6 +74,22 @@ struct Profile {
 }
 
 fn build(p: Profile, key: Option<&str>) -> Option<Selection> {
+    if let Some(kind) = brain::cli::Kind::parse(&p.adapter) {
+        if key.is_some() || !p.endpoint.is_empty() {
+            return None;
+        }
+        let cli = brain::cli::Cli::new(kind, &p.model).ok()?;
+        return Some(Selection {
+            brain: Arc::new(cli),
+            model: if p.model == "CLI default" {
+                p.adapter
+            } else {
+                p.model
+            },
+            monitor: (!p.monitor.is_empty()).then_some(p.monitor),
+            language: p.language,
+        });
+    }
     let url = url::Url::parse(&p.endpoint).ok()?;
     if !(url.scheme() == "https"
         || (url.scheme() == "http"

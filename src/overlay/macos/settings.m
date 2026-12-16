@@ -3,6 +3,20 @@
 
 extern bool dd_settings_apply(const char *, const char *, bool);
 extern void dd_settings_closed(void);
+extern int dd_cli_check(const char *, const char *, bool);
+static BOOL isCLI(NSString *adapter) {
+    return [@[@"codex-cli",@"claude-code",@"dsh"] containsObject:adapter ?: @""];
+}
+static NSString *cliState(int code) {
+    switch (code) {
+        case 1: return @"Login required";
+        case 2: return @"Available";
+        case 3: return @"DEEPSEEK_API_KEY required";
+        case 4: return @"Connected";
+        case 5: return @"Test failed · check login and model";
+        default: return @"Unavailable";
+    }
+}
 
 static NSString *const service = @"DeskDive.HUD.Brain";
 static NSURL *fileURL(void) {
@@ -52,6 +66,10 @@ bool dd_settings_restore(void) {
     @autoreleasepool {
         NSDictionary *d = readProfile();
         if (!d.count) return d != nil;
+        if (isCLI(d[@"adapter"])) {
+            if (![d[@"tested"] isEqual:@"yes"] || dd_cli_check([d[@"adapter"] UTF8String], [d[@"model"] UTF8String], false) != 2) return false;
+            return dd_settings_apply(json(d).UTF8String, NULL, true);
+        }
         NSString *key = lookup(d);
         if ([d[@"keychain"] isEqual:@"yes"] && !key.length) return false;
         return dd_settings_apply(json(d).UTF8String, key.UTF8String, true);
@@ -67,7 +85,10 @@ static NSArray *providers(void) {
         @[@"Gemini", @"openai-compat", @"https://generativelanguage.googleapis.com/v1beta/openai", @[@"gemini-2.5-flash",@"gemini-2.5-pro"]],
         @[@"DeepSeek", @"deepseek-chat", @"https://api.deepseek.com", @[@"deepseek-chat"]],
         @[@"Anthropic", @"anthropic", @"https://api.anthropic.com/v1", @[@"claude-sonnet-4-5"]],
-        @[@"Custom · OpenAI compatible", @"openai-compat", @"", @[]]
+        @[@"Custom · OpenAI compatible", @"openai-compat", @"", @[]],
+        @[@"Codex CLI", @"codex-cli", @"", @[@"CLI default"]],
+        @[@"Claude Code", @"claude-code", @"", @[@"CLI default",@"sonnet",@"opus",@"haiku"]],
+        @[@"DSH · DeepSeek Harness", @"dsh", @"", @[@"CLI default",@"deepseek-flash"]]
     ];
 }
 // This accessory process has no Edit menu. Route standard shortcuts to
@@ -84,13 +105,15 @@ static NSArray *providers(void) {
 }
 @end
 
-@interface DDSettings : NSObject <NSWindowDelegate, NSURLSessionTaskDelegate, NSTextFieldDelegate>
+@interface DDSettings : NSObject <NSWindowDelegate, NSURLSessionTaskDelegate, NSComboBoxDelegate>
 @property(strong) NSPanel *panel;
 @property(strong) NSPopUpButton *provider, *display, *language;
 @property(strong) NSComboBox *model;
 @property(strong) NSTextField *endpoint, *feedback, *privacy;
 @property(strong) NSSecureTextField *key;
-@property(strong) NSButton *test;
+@property(strong) NSButton *test, *saveButton;
+@property(copy) NSString *verifiedModel;
+@property NSUInteger attempt;
 @property(strong) NSDictionary *saved;
 @property(strong) NSURLSessionDataTask *task;
 @end
@@ -128,7 +151,23 @@ static DDSettings *controller;
     title.frame = NSMakeRect(26,471,480,30);
     [self label:@"Choose which model handles requests typed into DeskDive." y:450].textColor = NSColor.secondaryLabelColor;
     self.provider = [NSPopUpButton new];
-    for (NSArray *p in providers()) [self.provider addItemWithTitle:p[0]];
+    self.provider.autoenablesItems = NO;
+    for (NSArray *p in providers()) {
+        [self.provider addItemWithTitle:p[0]];
+        if (!isCLI(p[1])) continue;
+        NSMenuItem *item = self.provider.lastItem;
+        item.enabled = NO;
+        NSPanel *panel = self.panel;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+            int result = dd_cli_check([p[1] UTF8String], "CLI default", false);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.panel != panel) return;
+                item.title = [NSString stringWithFormat:@"%@ — %@",p[0],cliState(result)];
+                item.enabled = result == 2;
+                if (self.provider.selectedItem == item) [self changed:nil];
+            });
+        });
+    }
     if (self.saved[@"provider"]) [self.provider selectItemWithTitle:self.saved[@"provider"]];
     if (self.provider.indexOfSelectedItem < 0) [self.provider selectItemAtIndex:0];
     self.provider.target = self;
@@ -136,6 +175,7 @@ static DDSettings *controller;
     [self row:@"Brain provider" field:self.provider y:403];
     self.model = [NSComboBox new];
     self.model.completes = YES;
+    self.model.delegate = self;
     self.model.placeholderString = @"Enter model ID or test connection";
     [self row:@"Model" field:self.model y:360];
     self.endpoint = [NSTextField new];
@@ -178,6 +218,7 @@ static DDSettings *controller;
     cancel.keyEquivalent = @"\e";
     [self add:cancel x:302 y:23 w:104 h:34];
     NSButton *save = [NSButton buttonWithTitle:@"Save" target:self action:@selector(save:)];
+    self.saveButton = save;
     save.keyEquivalent = @"\r";
     [self add:save x:408 y:23 w:108 h:34];
     [self changed:nil];
@@ -188,6 +229,7 @@ static DDSettings *controller;
 }
 - (void)cancel:(id)sender { [self.panel close]; }
 - (void)windowWillClose:(NSNotification *)notification {
+    self.attempt++;
     [self.task cancel];
     self.task = nil;
     self.key.stringValue = @"";
@@ -198,11 +240,20 @@ static DDSettings *controller;
     self.feedback.toolTip = message;
     self.feedback.textColor = error ? NSColor.systemRedColor : NSColor.systemGreenColor;
 }
+- (BOOL)cliSelected {
+    return isCLI(providers()[self.provider.indexOfSelectedItem][1]);
+}
 - (void)resetTest {
+    self.attempt++;
+    self.verifiedModel = nil;
+    self.saveButton.enabled = ![self cliSelected];
     [self.task cancel];
     self.task = nil;
     self.feedback.stringValue = @"";
     self.test.enabled = self.provider.indexOfSelectedItem > 0;
+}
+- (void)comboBoxSelectionDidChange:(NSNotification *)note {
+    if ([self cliSelected]) [self resetTest];
 }
 - (void)controlTextDidChange:(NSNotification *)notification {
     [self resetTest];
@@ -224,6 +275,20 @@ static DDSettings *controller;
     [self.model addItemsWithObjectValues:p[3]];
     self.model.stringValue = same ? self.saved[@"model"] : [p[3] firstObject] ?: @"";
     self.key.stringValue = @"";
+    if (isCLI(p[1])) {
+        BOOL ready = self.provider.selectedItem.enabled;
+        self.endpoint.enabled = self.key.enabled = NO;
+        self.endpoint.stringValue = @"";
+        self.endpoint.placeholderString = @"Managed by the local CLI";
+        self.key.placeholderString = @"Uses CLI credentials";
+        self.test.enabled = self.model.enabled = ready;
+        self.privacy.stringValue = [p[1] isEqual:@"dsh"] ?
+            @"DSH receives commands and text recognized on screen by macOS. Test Connection sends a short prompt without screen data and may use quota." :
+            @"The CLI receives commands and screenshots and can send them to its model provider. Test Connection sends a short prompt without screen data and may use quota.";
+        [self message:ready ? @"Test this model before saving." : @"CLI unavailable or checking credentials." error:!ready];
+        return;
+    }
+    self.endpoint.placeholderString = @"https://host.example/v1";
     self.key.enabled = i > 1;
     self.key.placeholderString = same && [self.saved[@"keychain"] isEqual:@"yes"] ?
         @"Saved in Keychain · type to replace" : i <= 1 ? @"Not required" :
@@ -234,6 +299,12 @@ static DDSettings *controller;
 }
 - (NSDictionary *)profile {
     NSArray *p = providers()[self.provider.indexOfSelectedItem];
+    if (isCLI(p[1])) {
+        if (!self.provider.selectedItem.enabled) return nil;
+        return @{@"provider":p[0], @"adapter":p[1], @"endpoint":@"", @"keychain":@"no",
+            @"model":self.model.stringValue, @"monitor":self.display.selectedItem.representedObject ?: @"",
+            @"language":@[@"",@"pt",@"en"][self.language.indexOfSelectedItem], @"tested":@"yes"};
+    }
     NSString *endpoint = self.endpoint.stringValue;
     while ([endpoint hasSuffix:@"/"]) endpoint = [endpoint substringToIndex:endpoint.length-1];
     NSURLComponents *url = [NSURLComponents componentsWithString:endpoint];
@@ -270,7 +341,10 @@ static DDSettings *controller;
     NSString *key = nil;
     if (d.count) {
         if (![d[@"model"] length]) { [self message:@"Choose or enter a model ID." error:YES]; return; }
-        key = [self credential:d];
+        if (isCLI(d[@"adapter"]) && ![d[@"model"] isEqual:self.verifiedModel]) {
+            [self message:@"Test this model before saving." error:YES]; return;
+        }
+        key = isCLI(d[@"adapter"]) ? @"" : [self credential:d];
         if (!key) return;
         if (!dd_settings_apply(json(d).UTF8String,key.length ? key.UTF8String : NULL,false)) {
             [self message:@"Check the model, endpoint and key format." error:YES]; return;
@@ -298,6 +372,26 @@ static DDSettings *controller;
 - (void)check:(id)sender {
     NSDictionary *d = [self profile];
     if (!d) return;
+    if (isCLI(d[@"adapter"])) {
+        if (![d[@"model"] length]) { [self message:@"Choose a model or CLI default." error:YES]; return; }
+        [self resetTest];
+        NSUInteger request = self.attempt;
+        self.test.enabled = NO;
+        [self message:@"Testing CLI without a screenshot…" error:NO];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+            int result = dd_cli_check([d[@"adapter"] UTF8String], [d[@"model"] UTF8String], true);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (request != self.attempt || ![self.model.stringValue isEqual:d[@"model"]]) return;
+                self.test.enabled = YES;
+                if (result == 4) {
+                    self.verifiedModel = d[@"model"];
+                    self.saveButton.enabled = YES;
+                }
+                [self message:cliState(result) error:result != 4];
+            });
+        });
+        return;
+    }
     NSString *key = [self credential:d];
     if (!key) return;
     BOOL ollama = [d[@"adapter"] isEqual:@"ollama"];
