@@ -16,6 +16,7 @@ pub(super) struct Session {
     home: TempDir,
     id: Option<String>,
     turns: usize,
+    context_tokens: u64,
     bridge: Option<bridge::Bridge>,
     model: Option<String>,
 }
@@ -42,6 +43,7 @@ impl Planner {
             home,
             id: None,
             turns: 0,
+            context_tokens: 0,
             bridge: None,
             model: None,
         })))
@@ -54,6 +56,9 @@ impl Planner {
             return Ok(true);
         }
         Ok(false)
+    }
+    pub(super) fn conserve(&self) -> bool {
+        matches!(self,Self::Live(s) if s.context_tokens>=120_000)
     }
     pub(super) fn started(&self) -> bool {
         matches!(self,Self::Live(s) if s.turns>0)
@@ -365,9 +370,19 @@ impl Session {
                 continue;
             }
             match v["method"].as_str() {
+                Some("item/started" | "item/completed")
+                    if p["turnId"] == turn && p["item"]["type"] == "contextCompaction" =>
+                {
+                    crate::settings::feedback::working(if v["method"] == "item/started" {
+                        "Codex is compacting context…"
+                    } else {
+                        "Codex is thinking…"
+                    });
+                }
                 Some("error") if p["turnId"] == turn => diagnostics::provider_error(&p["error"]),
                 Some("thread/tokenUsage/updated") if p["turnId"] == turn => {
                     let u = &p["tokenUsage"]["last"];
+                    self.context_tokens = u["totalTokens"].as_u64().unwrap_or_default();
                     diagnostics::usage(
                         u["totalTokens"].as_u64(),
                         u["cachedInputTokens"].as_u64(),
@@ -538,6 +553,7 @@ done"#,
             home: tempfile::tempdir().unwrap(),
             id: None,
             turns: 0,
+            context_tokens: 0,
             bridge: None,
             model: None,
         }));

@@ -68,6 +68,9 @@ fn catalog(actions: &[Value]) -> Vec<Value> {
                         == (name == "overlay_annotate")
                     {
                         props[key] = a["parameters"].clone();
+                        if key == "text" {
+                            props[key]["properties"]["tab_after_match"] = json!({"type":"boolean","description":"For a single plain form field only. Request Tab if a fresh observation shows this new value in the same window. Never submit. Check receipts for actual actions."});
+                        }
                         props[key]["description"] = a["description"].clone();
                     }
                 }
@@ -141,7 +144,9 @@ fn validate(d: &Decision, tools: &[Value]) -> std::result::Result<(), &'static s
             .find_map(|t| t["inputSchema"]["properties"].get(&d.tool))
             .ok_or("invalid_operation")?;
         let args: Value = serde_json::from_str(&d.arguments).map_err(|_| "invalid_arguments")?;
-        if !declared_fields(&args, schema) {
+        if !declared_fields(&args, schema)
+            || args.get("tab_after_match").is_some_and(|v| !v.is_boolean())
+        {
             return Err("invalid_fields");
         }
         if d.tool == "focus_app" {
@@ -219,6 +224,7 @@ impl Bridge {
         } else {
             "invalid_operation"
         };
+        crate::settings::feedback::working("Codex is correcting a rejected action…");
         self.rejected += 1;
         let name = decision.as_ref().map_or("unknown", |d| d.tool.as_str());
         diagnostics::rejection(name, reason, self.rejected);
@@ -342,6 +348,20 @@ tool_timeout_sec = 300
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn field_followup_is_boolean_and_cannot_inject_keys() {
+        let tools = catalog(&tools::declarations_with_targets(false));
+        for flag in [
+            json!(true),
+            json!(false),
+            json!("Enter"),
+            json!(["Cmd", "s"]),
+        ] {
+            let d=decode(&json!({"name":"desktop_act","arguments":{"revision":1,"text":{"text":"title","tab_after_match":flag}}}),&tools).unwrap();
+            assert_eq!(validate(&d, &tools).is_ok(), flag.is_boolean());
+        }
+    }
+
     #[test]
     fn only_scoped_single_actions() {
         let tools = catalog(

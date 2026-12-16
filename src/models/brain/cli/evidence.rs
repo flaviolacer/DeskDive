@@ -39,27 +39,84 @@ fn crop_axis(origin: i32, span: u32, start: i32, len: u32, pixels: u32) -> Optio
     let right = scale(a + i64::from(len));
     (left < right).then_some((left, right - left))
 }
-fn bounded_lines(raw: &str) -> Vec<String> {
+fn bounded_lines(raw: &str) -> Vec<Line> {
     let Ok(lines) = serde_json::from_str::<Vec<Line>>(raw) else {
         return vec![];
     };
-    let mut remaining = 4096;
+    let mut remaining = 3072;
     let mut out = Vec::new();
-    for l in lines.into_iter().rev() {
-        if l.text.trim().is_empty()
+    for l in lines.into_iter() {
+        if !(0.0..=1.0).contains(&l.x)
+            || !(0.0..=1.0).contains(&l.y)
+            || l.text.trim().is_empty()
             || crate::settings::history::sensitive(&l.text)
             || l.text.len() > 512
         {
             continue;
         }
-        if l.text.len() > remaining || out.len() >= 48 {
+        if l.text.len() > remaining || out.len() >= 96 {
             break;
         }
         remaining -= l.text.len();
-        out.push(l.text);
+        out.push(l);
     }
-    out.reverse();
+
     out
+}
+
+// Normalized bounds relative to the entire capture, even on a secondary display.
+pub(super) struct Window {
+    pub bounds: [f64; 4],
+    pub lines: Vec<String>,
+    pub pixels: std::sync::Arc<image::RgbaImage>,
+}
+
+fn positioned(raw: &str, [left, top, width, height]: [f64; 4]) -> Vec<String> {
+    let mut lines = vec![];
+    for l in bounded_lines(raw) {
+        let line = format!(
+            "{:.3},{:.3} {}",
+            left + width * l.x,
+            top + height * l.y,
+            l.text.trim()
+        );
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+// Only compare consecutive readings of the same window. Discard the baseline
+// whenever the planner needs a complete snapshot or a retry.
+pub(super) fn changes(previous: &[String], current: &[String]) -> Value {
+    let snapshot = json!({"lines":current});
+    if previous.is_empty() || current.is_empty() {
+        return snapshot;
+    }
+    let delta = json!({
+        "added":current.iter().filter(|l| !previous.contains(l)).collect::<Vec<_>>(),
+        "removed":previous.iter().filter(|l| !current.contains(l)).collect::<Vec<_>>()
+    });
+    if delta.to_string().len() < snapshot.to_string().len() {
+        delta
+    } else {
+        snapshot
+    }
+}
+
+pub(super) fn new_field(previous: &[String], current: &[String], text: &str) -> bool {
+    let occurrences = |lines: &[String]| {
+        lines
+            .iter()
+            .filter(|l| l.split_once(' ').is_some_and(|(_, v)| v == text))
+            .count()
+    };
+    !previous.is_empty()
+        && !text.trim().is_empty()
+        && !text.chars().any(char::is_control)
+        && occurrences(previous) == 0
+        && occurrences(current) == 1
 }
 
 impl Evidence {
@@ -68,7 +125,7 @@ impl Evidence {
     pub(super) async fn read_window(
         &self,
         frame: std::sync::Arc<image::RgbaImage>,
-    ) -> Option<Vec<String>> {
+    ) -> Option<Window> {
         let c = self.capture?;
         let w = self.window?;
         let (x, width) = crop_axis(c.x, c.width, w.x, w.width, frame.width())?;
@@ -76,12 +133,22 @@ impl Evidence {
         tokio::task::spawn_blocking(move || {
             let crop = image::imageops::crop_imm(&*frame, x, y, width, height).to_image();
             let mut bytes = Vec::new();
-            let rgb = image::DynamicImage::ImageRgba8(crop).into_rgb8();
+            let rgb = image::DynamicImage::ImageRgba8(crop.clone()).into_rgb8();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95)
                 .encode_image(&rgb)
                 .ok()?;
-            let raw = ocr(&STANDARD.encode(bytes), false).ok()?;
-            Some(bounded_lines(&raw))
+            let raw = ocr(&STANDARD.encode(bytes), false).unwrap_or_default();
+            let bounds = [
+                x as f64 / frame.width() as f64,
+                y as f64 / frame.height() as f64,
+                width as f64 / frame.width() as f64,
+                height as f64 / frame.height() as f64,
+            ];
+            Some(Window {
+                bounds,
+                lines: positioned(&raw, bounds),
+                pixels: std::sync::Arc::new(crop),
+            })
         })
         .await
         .ok()
@@ -253,18 +320,45 @@ mod tests {
     }
 
     #[test]
+    fn tab_requires_a_new_unique_field_value() {
+        let before = vec!["0.1,0.2 Title".into()];
+        let after = vec!["0.1,0.2 Example".into()];
+        assert!(new_field(&before, &after, "Example"));
+        assert!(!new_field(&after, &after, "Example"));
+        assert!(!new_field(&before, &after, "Exam"));
+        assert!(!new_field(&[], &after, "Example"));
+        assert!(!new_field(
+            &before,
+            &[after[0].clone(), "0.3,0.5 Example".into()],
+            "Example"
+        ));
+    }
+
+    #[test]
+    fn positioned_deltas_preserve_location_and_filter_secrets() {
+        let line = json!({"text":"Field","x":0.5,"y":0.25});
+        let raw = json!([line,line,{"text":"API_KEY=hidden","x":0.0,"y":0.0}]);
+        let lines = positioned(&raw.to_string(), [0.5, 0.1, 0.4, 0.8]);
+        assert_eq!(lines, ["0.700,0.300 Field"]);
+        let mut more = lines.clone();
+        more.push("second line".into());
+        assert_eq!(changes(&more, &more), json!({"added":[],"removed":[]}));
+        assert_eq!(changes(&more, &[]), json!({"lines":[]}));
+    }
+
+    #[test]
     fn window_text_is_scoped_and_bounded() {
         assert_eq!(crop_axis(-800, 800, -900, 200, 1600), Some((0, 200)));
         assert_eq!(crop_axis(-800, 800, 0, 200, 1600), None);
         assert_eq!(crop_axis(100, 0, 100, 10, 100), None);
-        let data = (0..60)
+        let data = (0..100)
             .map(|i| json!({"text":format!("line {i}"),"x":0.5,"y":0.5}))
             .chain([json!({"text":"API_KEY=hidden","x":0.0,"y":0.0})])
             .collect::<Vec<_>>();
         let lines = bounded_lines(&json!(data).to_string());
-        assert_eq!(lines.len(), 48);
-        assert_eq!(lines[0], "line 12");
-        assert_eq!(lines[47], "line 59");
+        assert_eq!(lines.len(), 96);
+        assert_eq!(lines[0].text, "line 0");
+        assert_eq!(lines[95].text, "line 95");
     }
 
     #[test]
