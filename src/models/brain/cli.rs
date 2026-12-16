@@ -20,6 +20,8 @@ use tokio::{
     time::timeout,
 };
 
+mod evidence;
+
 type Result<T> = std::result::Result<T, ModelError>;
 fn unavailable() -> ModelError {
     ModelError::Unavailable("CLI unavailable. Test the connection in Settings.".into())
@@ -298,13 +300,26 @@ impl Cli {
     }
 
     async fn decide(&self, prompt: &str, screen: Option<String>) -> Result<Decision> {
+        self.infer(prompt, screen, None).await
+    }
+
+    async fn infer(
+        &self,
+        prompt: &str,
+        screen: Option<String>,
+        verdicts: Option<&[&str]>,
+    ) -> Result<Decision> {
         let temp = tempfile::tempdir().map_err(|_| unavailable())?;
         let dir = temp.path();
         let mut cmd = self.command(dir);
         let mut input = prompt.as_bytes().to_vec();
         match self.kind {
             Kind::Codex => {
-                let schema = json!({"type":"object","additionalProperties":false,"properties":{"tool":{"type":"string"},"arguments":{"type":"string"},"text":{"type":"string"}},"required":["tool","arguments","text"]});
+                let mut schema = json!({"type":"object","additionalProperties":false,"properties":{"tool":{"type":"string"},"arguments":{"type":"string"},"text":{"type":"string"}},"required":["tool","arguments","text"]});
+                if let Some(choices) = verdicts {
+                    schema["properties"]["tool"]["enum"] = json!(choices);
+                    schema["properties"]["arguments"]["enum"] = json!(["{}"]);
+                }
                 std::fs::write(dir.join("reply.json"), schema.to_string())
                     .map_err(|_| unavailable())?;
                 cmd.args([
@@ -393,7 +408,7 @@ impl Cli {
                     "-",
                 ]);
                 if let Some(jpeg) = screen {
-                    let text = tokio::task::spawn_blocking(move || ocr(&jpeg))
+                    let text = tokio::task::spawn_blocking(move || ocr(&jpeg, false))
                         .await
                         .map_err(|_| invalid())??;
                     input.extend_from_slice(
@@ -409,13 +424,13 @@ impl Cli {
 }
 
 unsafe extern "C" {
-    fn dd_read_screen(data: *const u8, length: usize) -> *mut c_char;
+    fn dd_read_screen(data: *const u8, length: usize, fast: bool) -> *mut c_char;
     fn dd_release_lines(lines: *mut c_char);
 }
-fn ocr(jpeg: &str) -> Result<String> {
+fn ocr(jpeg: &str, fast: bool) -> Result<String> {
     let data = STANDARD.decode(jpeg).map_err(|_| invalid())?;
     // Vision consumes the bytes synchronously and returns a copied UTF-8 JSON string.
-    let ptr = unsafe { dd_read_screen(data.as_ptr(), data.len()) };
+    let ptr = unsafe { dd_read_screen(data.as_ptr(), data.len(), fast) };
     if ptr.is_null() {
         return Err(ModelError::Unavailable(
             "Screen text recognition failed".into(),
@@ -517,6 +532,14 @@ fn local_arrow(
 }
 
 impl Decision {
+    fn inspect() -> Self {
+        Self {
+            tool: "inspect".into(),
+            arguments: "{}".into(),
+            text: String::new(),
+        }
+    }
+
     fn focus_target(&self, apps: &[String]) -> Result<Focus> {
         let focus: Focus = serde_json::from_str(&self.arguments).map_err(|_| invalid())?;
         if !apps.contains(&focus.app) {
@@ -670,6 +693,9 @@ impl Cli {
         let budget = self.max_steps;
         let mut annotation_revision = None;
         let mut previous_id = None;
+        let mut manual_check: Option<(Decision, Value)> = None;
+        let mut guide = false;
+        let mut rejected = false;
         for step in 0..=budget {
             let mut scene = tools::Scene::default();
             let observation = if step == 0 {
@@ -679,6 +705,10 @@ impl Cli {
             };
             let mut view = None;
             let mut geometry = None;
+            let mut proof = evidence::Evidence {
+                guide,
+                ..Default::default()
+            };
             let image = match observation {
                 Some(BrainInput::Observation {
                     observation: o,
@@ -697,6 +727,8 @@ impl Cli {
                         o.bounds,
                         o.monitors.iter().map(|m| m.bounds).collect::<Vec<_>>(),
                     ));
+                    proof.capture = Some(o.bounds);
+                    proof.window = o.active_window.as_ref().and_then(|w| w.bounds);
                     view = o.active_window.map(|w| {
                         let display = w.bounds.and_then(|b| {
                             o.monitors
@@ -711,6 +743,7 @@ impl Cli {
                         });
                         json!({"app":w.app,"window":w.id,"monitor":display})
                     });
+                    proof.view = json!(view);
                     crate::settings::history::observe(&ctx, json!(view));
                     Some(media::jpeg(o.frame, 1440).await?)
                 }
@@ -732,7 +765,12 @@ Recheck current state and do not replay previous actions.
 Choose ONE tool. Desktop actions use empty text. Messages use arguments "{{}}" and
 a short text in the user's language (prefer under 140 characters). Use ask_user for missing details, one at a
 time, then continue using the answer. Never put a question in done. For passwords,
-MFA or hands-on selections use wait_for_user, never ask for secrets in the bar.
+MFA or hands-on selections use wait_for_user only for a currently visible prompt
+in the foreground application. Never ask for secrets in the bar. Do not predict
+a challenge or infer it from history. Inspect the live state and verify each
+prerequisite action. A focused app does not prove execution. If a proposal was
+rejected, reassess the task from the latest observation. Never repeat a rejected
+claim or a possibly executed input. Report a precise blocker if evidence is missing.
 If a target is visible, point it out with arrow/circle before manual handoff.
 Do not record or repeat secrets. Manual completion is not proof of success.
 After Play verify a fresh view. Check outcomes, use completed only with evidence,
@@ -763,9 +801,50 @@ Task and previous steps: {}"#,
                 json!({"conversation":conversation,"task":task,"steps":history,"currentView":view,"captureAndDisplayBoundsPx":geometry}),
                 remaining = budget - step
             );
-            let decision = timeout(Duration::from_secs(60), self.decide(&prompt, image))
-                .await
-                .map_err(|_| ModelError::DeadlineExceeded)??;
+            let checking = manual_check.take();
+            let same_window = checking
+                .as_ref()
+                .is_none_or(|(_, window)| *window == proof.view);
+            let mut decision = if let Some((proposal, _)) = checking {
+                proposal
+            } else {
+                let proposal =
+                    timeout(Duration::from_secs(60), self.decide(&prompt, image.clone()))
+                        .await
+                        .map_err(|_| ModelError::DeadlineExceeded)??;
+                if proposal.tool == "wait_for_user" {
+                    // A handoff needs a new observation through the controller. A
+                    // screenshot taken before the planner ran could be stale.
+                    manual_check = Some((proposal, proof.view.clone()));
+                    Decision::inspect()
+                } else {
+                    proposal
+                }
+            };
+            if matches!(
+                decision.tool.as_str(),
+                "ask_user" | "wait_for_user" | "done" | "completed" | "failed"
+            ) {
+                crate::settings::feedback::working("Checking the evidence before replying…");
+                let accepted = same_window
+                    && timeout(
+                        Duration::from_secs(60),
+                        proof.verify(self, &decision, &task, &history, image),
+                    )
+                    .await
+                    .map_err(|_| ModelError::DeadlineExceeded)??;
+                if !accepted {
+                    if rejected || step == budget {
+                        return events.emit(BrainEvent::TaskResult {
+                            completed: false,
+                            message: "I could not verify the proposed step. Check the active window and the selected display.".into(),
+                        }).await;
+                    }
+                    rejected = true;
+                    history.push(json!({"proposal":decision.tool,"result":"Rejected: insufficient evidence. No message shown; no user action taken."}));
+                    decision = Decision::inspect();
+                }
+            }
             if matches!(
                 decision.tool.as_str(),
                 "ask_user" | "wait_for_user" | "completed" | "failed"
@@ -792,23 +871,9 @@ Task and previous steps: {}"#,
                 if step == budget {
                     break;
                 }
-                let manual = decision.tool == "wait_for_user"
-                    || crate::settings::history::sensitive(&message)
-                    || [
-                        "verification code",
-                        "código de verificação",
-                        "one-time code",
-                        "2fa",
-                        "mfa",
-                        "otp code",
-                    ]
-                    .iter()
-                    .any(|term| message.to_lowercase().contains(term));
-                let message = if manual && decision.tool == "ask_user" {
-                    "Use the target app directly. Never enter secrets here. Hide sensitive data before Play.".to_string()
-                } else {
-                    message
-                };
+                let manual = decision.tool == "wait_for_user";
+                rejected = false;
+                guide = false;
                 if history
                     .iter()
                     .rev()
@@ -916,6 +981,10 @@ Task and previous steps: {}"#,
                 }
             }
             let result = action_result(result)?;
+            if decision.tool != "inspect" {
+                guide = matches!(decision.tool.as_str(), "arrow" | "label" | "circle" | "box")
+                    && receipt == "executed";
+            }
             history
                 .push(json!({"view":view,"tool":decision.tool,"arguments":decision.arguments,"result":result}));
         }
@@ -1204,7 +1273,12 @@ echo '{"tool":"done","arguments":"{}","text":"OK"}'
             let tmp = tempfile::tempdir().unwrap();
             let binary = tmp.path().join("mock");
             let reply = |tool: &str, text: &str| {
-                let raw = json!({"tool":tool,"arguments":"{}","text":text}).to_string();
+                let args = if tool == "circle" {
+                    json!({"center":{"x":0.5,"y":0.5},"radius_px":25})
+                } else {
+                    json!({})
+                };
+                let raw = json!({"tool":tool,"arguments":args.to_string(),"text":text}).to_string();
                 if kind == Kind::Claude {
                     json!({"type":"result","is_error":false,"result":raw}).to_string()
                 } else {
@@ -1215,15 +1289,23 @@ echo '{"tool":"done","arguments":"{}","text":"OK"}'
                 r#"#!/bin/sh
 body=$(cat)
 case "$body" in
+ *'independent evidence review for ask_user'*) printf '%s\n' '{}' ;;
+ *'independent evidence review for wait_for_user'*) printf '%s\n' '{}' ;;
+ *'independent evidence review for completed'*) printf '%s\n' '{}' ;;
  *blue-answer*manual-ready*) printf '%s\n' '{}' ;;
+ *blue-answer*radius_px*25*) printf '%s\n' '{}' ;;
  *blue-answer*) printf '%s\n' '{}' ;;
  *demo-task*) printf '%s\n' '{}' ;;
  *) exit 2 ;;
 esac
 "#,
+                reply("clarification", ""),
+                reply("guide", ""),
+                reply("report", ""),
                 reply("completed", "ok"),
                 reply("wait_for_user", "Check it"),
-                reply("ask_user", "Color?")
+                reply("circle", ""),
+                reply("ask_user", "Qual a cor do slide sobre senhas?")
             );
             std::fs::write(&binary, script).unwrap();
             std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1233,7 +1315,7 @@ esac
                 bundled: false,
                 model: String::new(),
                 effort: String::new(),
-                max_steps: 4,
+                max_steps: 8,
             };
             let (tx, rx) = mpsc::unbounded();
             let mut ctx = ctx();
@@ -1251,7 +1333,7 @@ esac
                 120,
                 image::Rgba([0, 0, 255, 255]),
             ));
-            for i in 1..=3 {
+            for i in 1..=5 {
                 o.observation_id = i;
                 tx.unbounded_send(BrainInput::Observation {
                     observation: o.clone(),
@@ -1260,8 +1342,49 @@ esac
                 .unwrap();
                 let event = events.next().await.unwrap().unwrap();
                 match i {
-                    1 => assert_eq!(event, BrainEvent::AskUser("Color?".into())),
-                    2 => assert_eq!(event, BrainEvent::WaitForUser("Check it".into())),
+                    1 => assert_eq!(
+                        event,
+                        BrainEvent::AskUser("Qual a cor do slide sobre senhas?".into())
+                    ),
+                    2 | 3 => {
+                        let BrainEvent::Update { envelope, update } = event else {
+                            panic!("missing action")
+                        };
+                        if i == 2 {
+                            assert!(matches!(
+                                update,
+                                crate::control::Update::Ready(
+                                    crate::control::Action::Circle { .. }
+                                )
+                            ));
+                        } else {
+                            assert!(matches!(
+                                update,
+                                crate::control::Update::Ready(crate::control::Action::Inspect {
+                                    target: None
+                                })
+                            ));
+                        }
+                        let now = tokio::time::Instant::now();
+                        tx.unbounded_send(BrainInput::ToolResult {
+                            command_id: envelope.command_id,
+                            result: crate::control::ResultMsg::Executed {
+                                receipt: crate::desktop::Receipt {
+                                    observation_id: i,
+                                    started_at: now,
+                                    completed_at: now,
+                                },
+                                timings: crate::control::Timings {
+                                    queued: Duration::ZERO,
+                                    grounding: None,
+                                    execution: Duration::ZERO,
+                                },
+                            },
+                        })
+                        .unwrap();
+                        continue;
+                    }
+                    4 => assert_eq!(event, BrainEvent::WaitForUser("Check it".into())),
                     _ => {
                         assert_eq!(
                             event,
@@ -1283,6 +1406,80 @@ esac
                 ))
                 .unwrap();
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_intervention_is_never_shown_or_replayed() {
+        use crate::control::{Action, Evidence, ResultMsg, Update};
+        use futures::channel::mpsc;
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("mock");
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
+cat >/dev/null
+echo '{"tool":"wait_for_user","arguments":"{}","text":"Authenticate now"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = Cli {
+            kind: Kind::Codex,
+            binary,
+            bundled: false,
+            model: String::new(),
+            effort: String::new(),
+            max_steps: 8,
+        };
+        let (tx, rx) = mpsc::unbounded();
+        let ctx = ctx();
+        let mut events = transport::output(ctx.clone(), move |events| async move {
+            cli.drive(ctx, rx.boxed(), "Review a window".into(), vec![], events)
+                .await
+        });
+        let mut o = FakeDesktop::new()
+            .observe(CaptureRequest::default())
+            .await
+            .unwrap();
+        o.active_window = None;
+        o.frame = std::sync::Arc::new(image::RgbaImage::new(180, 120));
+        for i in 1..=4 {
+            o.observation_id = i;
+            tx.unbounded_send(BrainInput::Observation {
+                observation: o.clone(),
+                scene_revision: i,
+            })
+            .unwrap();
+            let next = events.next().await.unwrap().unwrap();
+            if i == 4 {
+                assert!(matches!(
+                    next,
+                    BrainEvent::TaskResult {
+                        completed: false,
+                        ..
+                    }
+                ));
+                break;
+            }
+            let BrainEvent::Update {
+                envelope,
+                update: Update::Ready(Action::Inspect { target: None }),
+            } = next
+            else {
+                panic!("only inspection allowed")
+            };
+            tx.unbounded_send(BrainInput::ToolResult {
+                command_id: envelope.command_id,
+                result: ResultMsg::Verified(Evidence {
+                    observation_id: i + 1,
+                    verdict: crate::models::Verdict::Confirmed {
+                        reason: "captured".into(),
+                    },
+                    elapsed: Duration::ZERO,
+                }),
+            })
+            .unwrap();
         }
     }
 
@@ -1309,6 +1506,7 @@ esac
             r#"#!/bin/sh
 body=$(cat)
 case "$body" in
+    *'independent evidence review for done'*) printf '%s\n' '{}'; exit 0 ;;
     *memory-proof*) ;;
     *) exit 9 ;;
 esac
@@ -1318,6 +1516,7 @@ case "$body" in
     *) printf '%s\n' '{}' ;;
 esac
 "#,
+            reply("report", json!({}), ""),
             reply("done", json!({}), "complete"),
             reply("text", json!({"text":"typed-marker"}), ""),
             reply(

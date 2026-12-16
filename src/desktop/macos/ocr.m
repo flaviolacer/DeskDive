@@ -1,13 +1,13 @@
 #import <Vision/Vision.h>
 
 // Return only recognized lines and their normalized centers, never the pixels.
-char *dd_read_screen(const void *bytes, size_t length) {
+char *dd_read_screen(const void *bytes, size_t length, bool fast) {
     @autoreleasepool {
         if (@available(macOS 10.15, *)) {
             NSData *jpeg = [NSData dataWithBytes:bytes length:length];
             VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithData:jpeg options:@{}];
             VNRecognizeTextRequest *request = [VNRecognizeTextRequest new];
-            request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+            request.recognitionLevel = fast ? VNRequestTextRecognitionLevelFast : VNRequestTextRecognitionLevelAccurate;
             if (![handler performRequests:@[request] error:nil]) return NULL;
             NSMutableArray *lines = [NSMutableArray array];
             for (VNRecognizedTextObservation *item in request.results) {

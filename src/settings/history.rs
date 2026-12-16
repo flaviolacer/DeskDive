@@ -55,7 +55,7 @@ static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::defaul
 static REUSE: Mutex<Option<String>> = Mutex::new(None);
 const IDLE: Duration = Duration::from_secs(15 * 60);
 
-pub(crate) fn sensitive(text: &str) -> bool {
+fn sensitive(text: &str) -> bool {
     let lower = text.to_lowercase();
     [
         "password",
