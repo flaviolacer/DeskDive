@@ -339,7 +339,7 @@ async fn double_escape_ignores_synthetic_keys_and_escapes_outside_the_window() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn pause_cancels_the_command_and_play_never_replays_it() {
+async fn pause_after_desktop_input_never_replays_it() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     io.hud.push(OverlayEvent::BeginEdit);
@@ -347,13 +347,77 @@ async fn pause_cancels_the_command_and_play_never_replays_it() {
     io.hud.push(OverlayEvent::SubmitCommand("test".into()));
     until_inputs(&io, 2).await;
     let ctx = io.brains.lock().unwrap()[0].0.clone();
+    brain_submit(&io, &control, Update::Ready(Action::Text("once".into()))).await;
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
     io.hud.push(OverlayEvent::PauseClicked);
     until_state(&control, SessionState::Paused).await;
     assert!(ctx.cancellation_token.is_cancelled());
     io.hud.push(OverlayEvent::ResumeClicked);
     until_state(&control, SessionState::Ready).await;
     assert_eq!(io.brains.lock().unwrap().len(), 1);
-    assert!(io.applied.lock().unwrap().is_empty());
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn play_rechecks_the_screen_after_pointer_takeover_or_pause() {
+    for manual in [false, true] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        io.hud.push(OverlayEvent::BeginEdit);
+        until_state(&control, SessionState::Editing).await;
+        io.hud.push(OverlayEvent::SubmitCommand("check".into()));
+        until_inputs(&io, 2).await;
+        let ctx = io.brains.lock().unwrap()[0].0.clone();
+        if manual {
+            io.hud.push(OverlayEvent::PauseClicked);
+        } else {
+            io.physical(InputKind::Motion { dx: 200., dy: 100. });
+        }
+        until_state(&control, SessionState::Paused).await;
+        assert!(ctx.cancellation_token.is_cancelled());
+        let captures = io.captures.load(Ordering::SeqCst);
+        io.hud.push(OverlayEvent::ResumeClicked);
+        until_inputs(&io, 4).await;
+        assert!(io.captures.load(Ordering::SeqCst) > captures);
+        assert!(io.brains.lock().unwrap()[1].0.generation_id > ctx.generation_id);
+        assert_eq!(
+            io.brain_inputs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|i| matches!(i, BrainInput::Text(t) if t == "check"))
+                .count(),
+            2
+        );
+        assert!(io.applied.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn editing_or_mcp_resume_discards_the_paused_goal() {
+    for edit in [false, true] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        io.hud.push(OverlayEvent::BeginEdit);
+        until_state(&control, SessionState::Editing).await;
+        io.hud.push(OverlayEvent::SubmitCommand("check".into()));
+        until_inputs(&io, 2).await;
+        io.physical(key("a"));
+        until_state(&control, SessionState::Paused).await;
+        if edit {
+            io.hud.push(OverlayEvent::BeginEdit);
+            until_state(&control, SessionState::Editing).await;
+            io.hud.push(OverlayEvent::CancelEdit);
+            until_state(&control, SessionState::Paused).await;
+            io.hud.push(OverlayEvent::ResumeClicked);
+        } else {
+            control.resume().await.unwrap();
+        }
+        until_state(&control, SessionState::Ready).await;
+        assert_eq!(io.brains.lock().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]

@@ -51,6 +51,10 @@ impl Owner {
             error
         } else {
             self.bar_turn = bar;
+            #[cfg(target_os = "macos")]
+            if bar {
+                self.bar_goal = Some(text.clone());
+            }
             self.listen();
             self.prepare_brain(BrainInput::Text(text), reply);
             return;

@@ -255,7 +255,13 @@ impl PillLayout {
             }
             return None;
         }
-        if hit(self.resume) || (self.orb.contains(x, y) && *state == PillState::Paused) {
+        #[cfg(target_os = "macos")]
+        let orb_resume = self.settings.is_none();
+        #[cfg(not(target_os = "macos"))]
+        let orb_resume = true;
+        if hit(self.resume)
+            || (orb_resume && self.orb.contains(x, y) && *state == PillState::Paused)
+        {
             return Some(ResumeClicked);
         }
         if *state != PillState::Terminated && (hit(self.editor) || self.orb.contains(x, y)) {

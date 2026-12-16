@@ -33,6 +33,9 @@ enum Completion {
 
 pub(super) struct Owner {
     bar_turn: bool,
+    // Original user text only. Never retain a stale screen, tool call or approval.
+    #[cfg(target_os = "macos")]
+    bar_goal: Option<String>,
     status: ControlStatus,
     events: broadcast::Sender<SessionEvent>,
     job: Option<Job>,
@@ -64,6 +67,8 @@ impl Owner {
         Self {
             events: broadcast::channel(256).0,
             bar_turn: false,
+            #[cfg(target_os = "macos")]
+            bar_goal: None,
             status: ControlStatus {
                 session_id: Uuid::new_v4().to_string(),
                 generation_id: 1,
@@ -259,10 +264,7 @@ impl Owner {
             #[cfg(target_os = "macos")]
             OverlayEvent::PauseClicked => {
                 if matches!(self.status.state, Running | Listening) {
-                    self.pause_bar(
-                        "Command cancelled. Play returns to Ready without replaying it.",
-                    );
-                    let _ = self.interrupt(Paused).await;
+                    self.pause_for_input("Command paused.").await;
                 }
             }
             OverlayEvent::StopClicked => {
@@ -287,6 +289,16 @@ impl Owner {
                 }
             }
             OverlayEvent::ResumeClicked => {
+                #[cfg(target_os = "macos")]
+                if self.status.state == Paused
+                    && !crate::settings::open()
+                    && let Some(text) = self.bar_goal.take()
+                {
+                    self.last_escape = None;
+                    self.status.state = Ready;
+                    self.command(text, None, true).await;
+                    return;
+                }
                 if matches!(self.status.state, Paused | Editing) {
                     let _ = self.resume().await;
                 }
@@ -348,13 +360,33 @@ impl Owner {
         };
         if takeover && matches!(self.status.state, Running | Reviewing) {
             #[cfg(target_os = "macos")]
-            self.pause_bar(match event.kind {
-                InputKind::Motion { .. } => "Pointer moved. Command interrupted.",
-                InputKind::Button { .. } => "Click outside DeskDive. Command interrupted.",
-                InputKind::Scroll { .. } => "Scrolling detected. Command interrupted.",
-                InputKind::Key { .. } => "Keyboard input detected. Command interrupted.",
-            });
+            self.pause_for_input(match event.kind {
+                InputKind::Motion { .. } => "Pointer moved.",
+                InputKind::Button { .. } => "Clicked outside DeskDive.",
+                InputKind::Scroll { .. } => "Scrolling detected.",
+                InputKind::Key { .. } => "Keyboard input detected.",
+            })
+            .await;
+            #[cfg(not(target_os = "macos"))]
             let _ = self.interrupt(Paused).await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn pause_for_input(&mut self, reason: &str) {
+        let goal = if self.bar_turn && self.status.state == Running {
+            self.bar_goal.take()
+        } else {
+            None
+        };
+        let hint = if goal.is_some() {
+            "Press Play to recheck the screen and continue."
+        } else {
+            "Check the result before resubmitting. Play resets."
+        };
+        self.pause_bar(&format!("{reason} {hint}"));
+        if self.interrupt(Paused).await.is_ok() {
+            self.bar_goal = goal;
         }
     }
 
@@ -380,7 +412,10 @@ impl Owner {
         if matches!(self.status.state, Terminated | Paused | Editing) {
             self.last_escape = None;
             #[cfg(target_os = "macos")]
-            crate::settings::notice("");
+            {
+                self.bar_goal = None;
+                crate::settings::notice("");
+            }
             self.status.state = Ready;
             self.listen();
             self.present().await?;
@@ -406,7 +441,12 @@ impl Owner {
 
     fn retire_generation(&mut self) {
         #[cfg(target_os = "macos")]
-        self.pause_bar("Command interrupted");
+        {
+            if self.bar_goal.take().is_some() && self.status.state == Paused {
+                crate::settings::notice("");
+            }
+            self.pause_bar("Command interrupted");
+        }
         self.bar_turn = false;
         self.repeats.reset();
         self.token.cancel();
@@ -719,6 +759,13 @@ impl Owner {
     fn execute(&mut self, update: Update, reply: Destination) {
         #[cfg(target_os = "macos")]
         if self.bar_turn {
+            // Invalidate before dispatch: an interrupted action may have taken
+            // effect even if we never received a receipt. Refocusing is safe.
+            if gate::acts_on_desktop(&update)
+                && !matches!(&update, Update::SemanticAction { intent, .. } if intent == "focus_app")
+            {
+                self.bar_goal = None;
+            }
             crate::settings::feedback::action(&update);
         }
         let entering = self.status.state != Running;
