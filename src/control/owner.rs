@@ -122,6 +122,7 @@ impl Owner {
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                     #[cfg(target_os = "macos")]
                     if self.bar_turn {
+                        crate::settings::history::finish("Timed out");
                         crate::settings::notice(if self.pending.is_some() {
                             "Confirmation expired"
                         } else {
@@ -239,11 +240,15 @@ impl Owner {
     async fn overlay_event(&mut self, event: OverlayEvent) {
         match event {
             #[cfg(target_os = "macos")]
-            OverlayEvent::SettingsClicked => {
+            OverlayEvent::SettingsClicked | OverlayEvent::HistoryClicked => {
                 if !matches!(self.status.state, Reviewing | Terminated)
                     && self.interrupt(Paused).await.is_ok()
                 {
-                    crate::settings::show();
+                    if event == OverlayEvent::HistoryClicked {
+                        crate::settings::show_history();
+                    } else {
+                        crate::settings::show();
+                    }
                 }
             }
             OverlayEvent::StopClicked => {
@@ -361,6 +366,10 @@ impl Owner {
     }
 
     fn retire_generation(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.bar_turn {
+            crate::settings::history::finish("Interrupted");
+        }
         self.bar_turn = false;
         self.repeats.reset();
         self.token.cancel();
@@ -469,6 +478,7 @@ impl Owner {
                 if result.is_err() {
                     #[cfg(target_os = "macos")]
                     if self.bar_turn {
+                        crate::settings::history::finish("Capture failed");
                         crate::settings::notice("Capture failed · check display");
                     }
                     let _ = self.interrupt(Paused).await;

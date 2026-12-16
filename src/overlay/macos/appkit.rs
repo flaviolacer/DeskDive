@@ -78,6 +78,11 @@ impl Application {
                 if REDRAW.swap(false, Ordering::AcqRel) || crate::settings::redraw() {
                     w.events.push(UiInput::Redraw);
                 }
+                if !crate::settings::open()
+                    && let Some(text) = crate::settings::history::take_reuse()
+                {
+                    w.events.push(UiInput::Reuse(text));
+                }
             }
             msg!(self.0, c"updateWindows", ());
         }
@@ -377,6 +382,8 @@ impl Windows {
                     )
                 }
                 10 if self.editing => match msg!(event, c"keyCode", u16) {
+                    KeyCode::UP_ARROW => UiInput::Recall(true),
+                    KeyCode::DOWN_ARROW => UiInput::Recall(false),
                     KeyCode::DELETE => UiInput::Backspace,
                     KeyCode::ESCAPE => UiInput::Escape,
                     KeyCode::RETURN | KeyCode::ANSI_KEYPAD_ENTER => UiInput::Enter,

@@ -29,9 +29,40 @@ pub(super) trait Surfaces {
     fn poll(&mut self) -> ResultOf<Vec<UiInput>>;
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct Recall {
+    depth: usize,
+    draft: String,
+}
+#[cfg(target_os = "macos")]
+impl Recall {
+    fn navigate(&mut self, up: bool, text: &mut String, get: impl Fn(usize) -> Option<String>) {
+        if up {
+            if let Some(item) = get(self.depth) {
+                if self.depth == 0 {
+                    self.draft = std::mem::take(text);
+                }
+                self.depth += 1;
+                *text = item;
+            }
+        } else if self.depth > 0 {
+            self.depth -= 1;
+            *text = self
+                .depth
+                .checked_sub(1)
+                .and_then(get)
+                .unwrap_or_else(|| std::mem::take(&mut self.draft));
+        }
+    }
+}
 pub(super) enum UiInput {
     Click(i32, i32),
     Text(String),
+    #[cfg(target_os = "macos")]
+    Recall(bool),
+    #[cfg(target_os = "macos")]
+    Reuse(String),
     Backspace,
     Enter,
     Escape,
@@ -188,6 +219,8 @@ struct Hud<S> {
     layout: Option<PillLayout>,
     hidden: usize,
     editing: bool,
+    #[cfg(target_os = "macos")]
+    recall: Recall,
     command: String,
     countdown: Option<String>,
     answered: Option<u64>,
@@ -209,6 +242,8 @@ impl<S: Surfaces> Hud<S> {
             layout: None,
             hidden: 0,
             editing: false,
+            #[cfg(target_os = "macos")]
+            recall: Recall::default(),
             command: String::new(),
             countdown: None,
             answered: None,
@@ -249,6 +284,10 @@ impl<S: Surfaces> Hud<S> {
         let workspace = self.windows.workspace()?;
         let editing = scene.pill == PillState::Editing;
         if !editing {
+            #[cfg(target_os = "macos")]
+            {
+                self.recall = Recall::default();
+            }
             self.command.clear();
         }
         let layout = if workspace == self.workspace
@@ -354,6 +393,17 @@ impl<S: Surfaces> Hud<S> {
                     }
                 }
                 _ if self.hidden != 0 => {}
+                #[cfg(target_os = "macos")]
+                UiInput::Reuse(text) => {
+                    self.command = text;
+                    self.emit(OverlayEvent::BeginEdit)?;
+                }
+                #[cfg(target_os = "macos")]
+                UiInput::Recall(up) if self.editing => {
+                    self.recall
+                        .navigate(up, &mut self.command, crate::settings::history::command);
+                    repaint = true;
+                }
                 UiInput::Text(s) if self.editing => {
                     self.command.extend(s.chars().filter(|c| !c.is_control()));
                     repaint = true;
@@ -387,5 +437,25 @@ impl<S: Surfaces> Hud<S> {
             self.countdown = countdown;
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn arrows_preserve_unsent_draft_and_stop_at_history_bounds() {
+    let mut recall = Recall::default();
+    let mut text = "draft".to_owned();
+    for (up, expected) in [
+        (false, "draft"),
+        (true, "new"),
+        (true, "old"),
+        (true, "old"),
+        (false, "new"),
+        (false, "draft"),
+    ] {
+        recall.navigate(up, &mut text, |i| {
+            ["new", "old"].get(i).map(|s| s.to_string())
+        });
+        assert_eq!(text, expected);
     }
 }

@@ -105,6 +105,7 @@ static NSArray *providers(void) {
 }
 @end
 
+static void showHistory(NSPanel *parent);
 @interface DDSettings : NSObject <NSWindowDelegate, NSURLSessionTaskDelegate, NSComboBoxDelegate>
 @property(strong) NSPanel *panel;
 @property(strong) NSPopUpButton *provider, *display, *language;
@@ -197,8 +198,9 @@ static DDSettings *controller;
         NSWindowCollectionBehaviorFullScreenAuxiliary;
     NSTextField *title = [self label:@"Command bar" y:476];
     title.font = [NSFont systemFontOfSize:19 weight:NSFontWeightSemibold];
-    title.frame = NSMakeRect(26,471,480,30);
-    [self label:@"Choose which model handles requests typed into DeskDive." y:450].textColor = NSColor.secondaryLabelColor;
+    title.frame = NSMakeRect(26,471,285,30);
+    [self add:[NSButton buttonWithTitle:@"History & Memory…" target:self action:@selector(history:)] x:332 y:472 w:184 h:30];
+    [self label:@"Choose which model handles requests typed into DeskDive." y:440].textColor = NSColor.secondaryLabelColor;
     self.provider = [NSPopUpButton new];
     self.provider.autoenablesItems = NO;
     for (NSArray *p in providers()) {
@@ -295,6 +297,7 @@ static DDSettings *controller;
     [NSApp activateIgnoringOtherApps:YES];
     [self.panel makeKeyAndOrderFront:nil];
 }
+- (void)history:(id)sender { showHistory(self.panel); }
 - (void)cancel:(id)sender { [self.panel close]; }
 - (void)windowWillClose:(NSNotification *)notification {
     self.attempt++;
@@ -523,4 +526,182 @@ void dd_settings_show(void) {
         if (!controller) controller = [DDSettings new];
         [controller show];
     });
+}
+
+extern char *dd_history_json(void);
+extern void dd_history_free(char *);
+extern void dd_history_config(size_t, bool, bool, bool, bool);
+extern void dd_history_reuse(const char *);
+
+@interface DDHistory : NSObject <NSWindowDelegate,NSTableViewDelegate,NSTableViewDataSource,NSSearchFieldDelegate>
+@property(strong) NSPanel *panel;
+@property(weak) NSPanel *parent;
+@property(strong) NSSearchField *search;
+@property(strong) NSTableView *list;
+@property(strong) NSTextView *detail;
+@property(strong) NSButton *reuse, *memory, *persist, *clear;
+@property(strong) NSPopUpButton *limit;
+@property(strong) NSTextField *status;
+@property(copy) NSArray *entries, *items;
+@end
+
+@implementation DDHistory
+- (void)add:(NSView *)view frame:(NSRect)frame {
+    view.frame = frame;
+    [self.panel.contentView addSubview:view];
+}
+- (void)show:(NSPanel *)parent {
+    self.parent = parent;
+    self.panel = [[DDSettingsPanel alloc] initWithContentRect:NSMakeRect(0,0,650,560)
+        styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+    self.panel.title = @"History & Memory";
+    self.panel.delegate = self;
+    self.panel.releasedWhenClosed = NO;
+    self.panel.hidesOnDeactivate = NO;
+    self.panel.level = NSFloatingWindowLevel;
+    self.search = [NSSearchField new];
+    self.search.placeholderString = @"Search CLI commands and replies";
+    self.search.delegate = self;
+    [self add:self.search frame:NSMakeRect(20,508,610,30)];
+    NSScrollView *scroll = [NSScrollView new];
+    scroll.hasVerticalScroller = YES;
+    scroll.borderType = NSBezelBorder;
+    self.list = [NSTableView new];
+    self.list.headerView = nil;
+    self.list.rowHeight = 29;
+    self.list.usesAlternatingRowBackgroundColors = YES;
+    self.list.delegate = self;
+    self.list.dataSource = self;
+    self.list.allowsMultipleSelection = NO;
+    for (NSString *key in @[@"command",@"status"]) {
+        NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:key];
+        col.width = [key isEqual:@"command"] ? 424 : 154;
+        [self.list addTableColumn:col];
+    }
+    scroll.documentView = self.list;
+    [self add:scroll frame:NSMakeRect(20,334,610,162)];
+    NSScrollView *reply = [NSTextView scrollableTextView];
+    self.detail = reply.documentView;
+    self.detail.editable = NO;
+    self.detail.textContainerInset = NSMakeSize(8,8);
+    self.detail.font = [NSFont systemFontOfSize:13];
+    reply.borderType = NSBezelBorder;
+    [self add:reply frame:NSMakeRect(20,206,610,116)];
+    self.status = [NSTextField labelWithString:@""];
+    self.status.textColor = NSColor.secondaryLabelColor;
+    [self add:self.status frame:NSMakeRect(22,178,606,20)];
+    [self add:[NSTextField labelWithString:@"Recent commands"] frame:NSMakeRect(22,145,142,20)];
+    self.limit = [NSPopUpButton new];
+    [self.limit addItemsWithTitles:@[@"Off",@"10",@"25",@"50",@"100"]];
+    self.limit.target = self;
+    self.limit.action = @selector(change:);
+    [self add:self.limit frame:NSMakeRect(160,142,88,28)];
+    self.memory = [NSButton checkboxWithTitle:@"Share context across CLIs (10 turns · 15 min idle)" target:self action:@selector(change:)];
+    [self add:self.memory frame:NSMakeRect(264,143,370,24)];
+    self.persist = [NSButton checkboxWithTitle:@"Save history on this Mac between sessions" target:self action:@selector(change:)];
+    [self add:self.persist frame:NSMakeRect(20,113,600,24)];
+    NSTextField *warning = [NSTextField wrappingLabelWithString:@"Saving writes commands and replies to a local, unencrypted file. Avoid sensitive text. Turning saving off removes saved entries. Changes apply immediately."];
+    warning.font = [NSFont systemFontOfSize:12];
+    warning.textColor = NSColor.secondaryLabelColor;
+    [self add:warning frame:NSMakeRect(22,70,604,37)];
+    self.clear = [NSButton buttonWithTitle:@"Clear All…" target:self action:@selector(confirm:)];
+    [self add:self.clear frame:NSMakeRect(15,18,116,34)];
+    [self add:[NSButton buttonWithTitle:@"New Context" target:self action:@selector(reset:)] frame:NSMakeRect(134,18,140,34)];
+    NSButton *close = [NSButton buttonWithTitle:@"Done" target:self action:@selector(done:)];
+    close.keyEquivalent = @"\e";
+    [self add:close frame:NSMakeRect(352,18,100,34)];
+    self.reuse = [NSButton buttonWithTitle:@"Edit in Bar" target:self action:@selector(reuseCommand:)];
+    [self add:self.reuse frame:NSMakeRect(458,18,176,34)];
+    [self reload];
+    [self.panel makeFirstResponder:self.search];
+    if (parent) {
+        [parent beginSheet:self.panel completionHandler:nil];
+    } else {
+        [self.panel center];
+        [NSApp activateIgnoringOtherApps:YES];
+        [self.panel makeKeyAndOrderFront:nil];
+    }
+}
+- (void)reload {
+    char *raw = dd_history_json();
+    NSData *data = [NSData dataWithBytes:raw length:strlen(raw)];
+    dd_history_free(raw);
+    NSDictionary *d = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    self.entries = d[@"entries"];
+    [self.limit selectItemWithTitle:[d[@"limit"] integerValue] ? [d[@"limit"] stringValue] : @"Off"];
+    self.memory.state = [d[@"memory"] boolValue];
+    self.persist.state = [d[@"persist"] boolValue];
+    self.persist.enabled = [d[@"limit"] integerValue] > 0;
+    self.status.stringValue = [d[@"error"] boolValue] ? @"Cannot read or update the local history file." :
+        [NSString stringWithFormat:@"%lu commands   ·   %@ turns in context   ·   %@",(unsigned long)self.entries.count,d[@"count"],self.persist.state ? @"Saved locally" : @"Session only"];
+    [self filter];
+}
+- (void)filter {
+    NSString *q = self.search.stringValue;
+    self.items = q.length ? [self.entries filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *e, NSDictionary *bindings) {
+        (void)bindings;
+        return [e[@"command"] localizedCaseInsensitiveContainsString:q] || [e[@"answer"] localizedCaseInsensitiveContainsString:q];
+    }]] : self.entries;
+    [self.list reloadData];
+    if (self.items.count) [self.list selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    [self updateDetail];
+}
+- (void)controlTextDidChange:(NSNotification *)note { [self filter]; }
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)table { return self.items.count; }
+- (NSView *)tableView:(NSTableView *)table viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
+    NSTextField *label = [NSTextField labelWithString:self.items[row][column.identifier]];
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    if ([column.identifier isEqual:@"status"]) label.textColor = NSColor.secondaryLabelColor;
+    return label;
+}
+- (NSDictionary *)selected {
+    NSInteger i = self.list.selectedRow;
+    return i >= 0 && (NSUInteger)i < self.items.count ? self.items[i] : nil;
+}
+- (void)tableViewSelectionDidChange:(NSNotification *)note { [self updateDetail]; }
+- (void)updateDetail {
+    NSDictionary *e = self.selected;
+    self.reuse.enabled = e != nil;
+    self.reuse.toolTip = self.parent ? @"Close settings without saving changes and edit this command" : @"Review this command before sending it";
+    self.detail.string = e ? [NSString stringWithFormat:@"%@   ·   %@\n%@\n\n%@",e[@"provider"],e[@"status"],e[@"command"],e[@"answer"]] :
+        (self.entries.count ? @"No matches" : @"Your CLI commands and replies will appear here.");
+    [self.detail scrollRangeToVisible:NSMakeRange(0,0)];
+}
+- (void)applyClear:(BOOL)clear reset:(BOOL)reset {
+    dd_history_config(self.limit.titleOfSelectedItem.integerValue,self.memory.state,self.persist.state,clear,reset);
+    [self reload];
+}
+- (void)change:(id)sender { [self applyClear:NO reset:NO]; }
+- (void)reset:(id)sender { [self applyClear:NO reset:YES]; }
+- (void)confirm:(id)sender {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Clear command history and conversation context?";
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:@"Clear All"];
+    [alert beginSheetModalForWindow:self.panel completionHandler:^(NSModalResponse result) {
+        if (result == NSAlertSecondButtonReturn) [self applyClear:YES reset:YES];
+    }];
+}
+- (void)reuseCommand:(id)sender {
+    if (!self.selected) return;
+    dd_history_reuse([self.selected[@"command"] UTF8String]);
+    [self done:nil];
+    [self.parent close];
+}
+- (void)done:(id)sender {
+    if (self.parent) [self.parent endSheet:self.panel];
+    else [self.panel close];
+}
+- (void)windowWillClose:(NSNotification *)note {
+    if (!self.parent) dd_settings_closed();
+}
+@end
+
+static void showHistory(NSPanel *parent) {
+    static DDHistory *history;
+    history = [DDHistory new];
+    [history show:parent];
+}
+void dd_history_show(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{ showHistory(nil); });
 }

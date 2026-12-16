@@ -376,6 +376,25 @@ impl Renderer {
             }
         }
         #[cfg(target_os = "macos")]
+        if let Some(r) = layout.history {
+            let x = r.x as f32 + 18.;
+            let y = r.y as f32 + 18.;
+            if let Some(path) = rounded(r, 12.) {
+                fill(&mut p, &path, Color::rgb(44, 47, 54));
+            }
+            stroke(
+                &mut p,
+                &PathBuilder::from_circle(x, y, 9.).unwrap(),
+                INK,
+                1.6,
+            );
+            let mut hand = PathBuilder::new();
+            hand.move_to(x, y - 6.);
+            hand.line_to(x, y);
+            hand.line_to(x + 4., y + 3.);
+            stroke(&mut p, &hand.finish().unwrap(), INK, 1.8);
+        }
+        #[cfg(target_os = "macos")]
         if let Some(r) = layout.settings {
             let x = r.x as f32 + 18.;
             let y = r.y as f32 + 18.;

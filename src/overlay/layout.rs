@@ -33,6 +33,8 @@ pub struct PillLayout {
     pub editor: Option<Rect>,
     #[cfg(target_os = "macos")]
     pub settings: Option<Rect>,
+    #[cfg(target_os = "macos")]
+    pub history: Option<Rect>,
     pub stop: Option<Rect>,
     pub resume: Option<Rect>,
     pub confirm: Option<Rect>,
@@ -59,7 +61,7 @@ impl PillLayout {
             PillState::Paused => 672,
             PillState::Terminated => 148,
             _ => 512,
-        } + if gear { 44 } else { 0 })
+        } + if gear { 88 } else { 0 })
         .min(workspace.width);
         // Keep the countdown and review summary on their own rows if the
         // controls would crowd them out. Paused has the longest status label.
@@ -104,6 +106,8 @@ impl PillLayout {
         let resume = paused.then(|| control(84));
         #[cfg(target_os = "macos")]
         let settings = gear.then(|| control(36));
+        #[cfg(target_os = "macos")]
+        let history = gear.then(|| control(36));
         let orb = Rect {
             x: 8,
             y: if stacked {
@@ -155,6 +159,8 @@ impl PillLayout {
             orb,
             #[cfg(target_os = "macos")]
             settings,
+            #[cfg(target_os = "macos")]
+            history,
             editor,
             stop,
             resume,
@@ -178,6 +184,10 @@ impl PillLayout {
         let hit = |r: Option<Rect>| r.is_some_and(|rect| rect.contains(x, y));
         if hit(self.stop) {
             return Some(StopClicked);
+        }
+        #[cfg(target_os = "macos")]
+        if hit(self.history) {
+            return Some(HistoryClicked);
         }
         #[cfg(target_os = "macos")]
         if hit(self.settings) {
@@ -237,6 +247,7 @@ mod settings_tests {
                 let editor = layout.editor.unwrap();
                 assert!(editor.width > 0 && editor.x + editor.width as i32 <= gear.x);
                 for (r, event) in [
+                    (layout.history.unwrap(), OverlayEvent::HistoryClicked),
                     (gear, OverlayEvent::SettingsClicked),
                     (layout.stop.unwrap(), OverlayEvent::StopClicked),
                 ] {

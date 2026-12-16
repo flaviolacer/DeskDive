@@ -69,6 +69,7 @@ impl Owner {
             if self.bar_turn
                 && let BrainInput::Text(ref mut text) = input
             {
+                crate::settings::begin(&self.status.session_id, self.status.generation_id, text);
                 crate::settings::prepare(text, &mut request);
             }
             (input, request)
@@ -160,6 +161,10 @@ impl Owner {
                 }
             }
             Some(Ok(BrainEvent::Finished)) | None => {
+                #[cfg(target_os = "macos")]
+                if self.bar_turn {
+                    crate::settings::history::finish("Answered");
+                }
                 self.retire_generation();
                 self.status.state = Ready;
                 self.listen();
@@ -168,7 +173,9 @@ impl Owner {
             Some(Err(error)) => {
                 #[cfg(target_os = "macos")]
                 if self.bar_turn {
-                    crate::settings::notice(crate::settings::error_hint(&error));
+                    let reason = crate::settings::error_hint(&error);
+                    crate::settings::history::finish(reason);
+                    crate::settings::notice(reason);
                 }
                 let _ = self.events.send(SessionEvent::Error(error.to_string()));
                 let _ = self.interrupt(Paused).await;
@@ -179,6 +186,7 @@ impl Owner {
             Some(Ok(BrainEvent::TextDelta(text))) => {
                 #[cfg(target_os = "macos")]
                 if self.bar_turn {
+                    crate::settings::history::answer(&text);
                     crate::settings::answer(&text);
                 }
                 let _ = self.events.send(SessionEvent::Text(text));

@@ -12,7 +12,9 @@ use std::{
     },
 };
 
+pub(crate) mod history;
 struct Selection {
+    cli: Option<String>,
     brain: Arc<dyn Brain>,
     model: String,
     monitor: Option<String>,
@@ -27,10 +29,12 @@ static REDRAW: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
     fn dd_settings_show();
+    fn dd_history_show();
     fn dd_settings_restore() -> bool;
 }
 
 pub fn enable(default: bool) {
+    history::restore();
     ENABLED.store(true, Release);
     // Startup may probe a saved CLI using its own bounded async runtime.
     if std::thread::spawn(|| unsafe { dd_settings_restore() })
@@ -51,9 +55,13 @@ pub(crate) fn open() -> bool {
 pub(crate) fn redraw() -> bool {
     REDRAW.swap(false, AcqRel)
 }
+pub(crate) fn show_history() {
+    if enabled() && !OPEN.swap(true, AcqRel) {
+        unsafe { dd_history_show() }
+    }
+}
 pub(crate) fn show() {
-    if enabled() {
-        OPEN.store(true, Release);
+    if enabled() && !OPEN.swap(true, AcqRel) {
         unsafe { dd_settings_show() }
     }
 }
@@ -82,6 +90,7 @@ fn build(p: Profile, key: Option<&str>) -> Option<Selection> {
         }
         let cli = brain::cli::Cli::new(kind, &p.model, &p.effort).ok()?;
         return Some(Selection {
+            cli: Some(p.adapter.clone()),
             brain: Arc::new(cli),
             model: if p.model == "CLI default" {
                 p.adapter
@@ -113,6 +122,7 @@ fn build(p: Profile, key: Option<&str>) -> Option<Selection> {
         reasoning_effort: None,
     };
     Some(Selection {
+        cli: None,
         brain: brain::build(&config, key).ok()?,
         model: p.model,
         monitor: (!p.monitor.is_empty()).then_some(p.monitor),
@@ -206,6 +216,11 @@ pub(crate) fn answer(delta: &str) {
 }
 pub(crate) fn brain() -> Option<Arc<dyn Brain>> {
     ACTIVE.lock().unwrap().as_ref().map(|s| s.brain.clone())
+}
+pub(crate) fn begin(session: &str, generation: u64, text: &str) {
+    if let Some(cli) = ACTIVE.lock().unwrap().as_ref().and_then(|s| s.cli.as_ref()) {
+        history::begin(session, generation, cli, text);
+    }
 }
 pub(crate) fn prepare(text: &mut String, request: &mut CaptureRequest) {
     if let Some(s) = ACTIVE.lock().unwrap().as_ref() {

@@ -147,11 +147,36 @@ For a simple switch such as “Focus Notes”, the command bar can finish on
 local confirmation. For “Focus Notes and read the heading”, the CLI can
 select a running app by its role, even when the request omits its name.
 Each decision uses the original task, previous action results and the
-newest observation. This context lasts for one command. The bar has no
-searchable command history.
+newest observation.
 A task allows up to eight actions and a final answer within the session
 deadline. Switching apps manually can interrupt the sequence. Enter and
 multiline input from the macOS command bar require local confirmation.
+
+#### History & Memory
+
+Use ↑ and ↓ in the editor to browse recent CLI commands and return to
+your draft. Click the clock to search commands and replies, see status
+or choose **Edit in Bar**. Editing does not submit a command. Opening the
+panel pauses active work. The gear also opens **History & Memory**.
+
+- The recall list holds 100 commands by default. Select 50, 25, 10 or Off.
+- Conversational memory is separate. By default the three CLI adapters
+  share up to ten answered turns, including action outcomes and window
+  and display IDs. A short follow-up can continue the previous request.
+  Memory expires after 15 minutes of inactivity or when DeskDive exits.
+  Switching CLIs can send this context to a different provider.
+- **New Context** forgets the conversation but keeps the recall list.
+  **Clear All** clears both. To disable both, choose Off and uncheck
+  **Share context across CLIs**.
+- History stays in memory unless you enable saving. Saving writes the
+  current list and future commands, answers and statuses to
+  `~/.config/deskdive/history.json` (owner-only, unencrypted).
+  Turning saving off removes saved entries. Preferences remain in this file.
+  Saved entries never repopulate the model context on startup.
+- Screenshots and raw tool arguments are excluded. Commands and replies
+  can still contain private data. The filter skips likely credentials
+  and oversized entries and resets context in those cases. It cannot
+  identify every secret. Keep credentials out of the bar.
 
 Local CLIs may send data to remote services. During a task they receive
 running app names and the active window's app and ID when available.
@@ -159,7 +184,8 @@ Test Connection omits this information. Codex and Claude receive
 screenshots. For DSH, macOS Vision extracts text and positions locally
 and sends those instead. Screen text can contain sensitive information.
 To run the optional Codex integration test with synthetic pixels, use
-`cargo test --locked --lib codex_synthetic -- --ignored`.
+`cargo test --locked --lib codex_synthetic -- --ignored`. For the text-only
+context test, use `cargo test --locked --lib codex_context_reset -- --ignored`.
 
 ### Run and connect
 
