@@ -1,4 +1,4 @@
-# DeskDive v0.2.0 — Full Context Reference
+# DeskDive v0.2.0 - Full Context Reference
 
 > Native Rust open-source alternative to OpenAI Skydive. Single 16.3 MB (16,306,952 bytes) binary licensed under MIT OR Apache-2.0. Plug in any model (OpenAI-compatible APIs, Gemini 4 Live, DeepSeek, Ollama, or local CUDA workers) while cursor takeover pauses execution immediately and destructive clicks pause locally for explicit human confirmation.
 

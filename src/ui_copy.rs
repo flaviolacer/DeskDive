@@ -1,7 +1,7 @@
 pub const STATUS_READY: &str = "Ready";
 pub const STATUS_LISTENING: &str = "Listening";
 pub const STATUS_RUNNING: &str = "Running";
-pub const STATUS_PAUSED: &str = "Paused — you have control";
+pub const STATUS_PAUSED: &str = "Paused - you have control";
 pub const STATUS_EDITING: &str = "Type a command...";
 pub const STATUS_REVIEWING: &str = "Confirm action?";
 pub const STATUS_TERMINATED: &str = "Stopped";

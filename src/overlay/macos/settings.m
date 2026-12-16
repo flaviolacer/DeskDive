@@ -145,13 +145,13 @@ static DDSettings *controller;
         NSArray *p = providers()[i];
         if (!isCLI(p[1])) continue;
         NSMenuItem *item = [self.provider itemAtIndex:i];
-        if (!item.enabled) item.title = [p[0] stringByAppendingString:@" — Checking…"];
+        if (!item.enabled) item.title = [p[0] stringByAppendingString:@" - Checking…"];
         NSPanel *panel = self.panel;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
             int result = dd_cli_check([p[1] UTF8String], "CLI default", "", false);
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (self.panel != panel) return;
-                item.title = [NSString stringWithFormat:@"%@ — %@",p[0],cliState(result)];
+                item.title = [NSString stringWithFormat:@"%@ - %@",p[0],cliState(result)];
                 item.enabled = result == 2;
                 if (self.provider.selectedItem == item && !item.enabled) [self changed:nil];
                 else if (self.provider.selectedItem == item && !self.model.enabled) [self changed:nil];

@@ -28,7 +28,7 @@
 
 </div>
 
-DeskDive compiles to a single **16.3 MB** native Rust binary with no Electron or Chromium shell. Local desktop operations run in milliseconds: **under 6 ms** 1080p capture (`5.74 ms` p50), **10–15 ms** real-desktop clicks and emergency stop (`10.74 ms`), **49 ms/step (~20 actions/sec)** full desktop control loops, and **under 25 ms/step (~40 steps/sec)** local GPU pointer control with `Dexter-1-0.8B` on an RTX 4090.
+DeskDive compiles to a single **16.3 MB** native Rust binary with no Electron or Chromium shell. Local desktop operations run in milliseconds: **under 6 ms** 1080p capture (`5.74 ms` p50), **10-15 ms** real-desktop clicks and emergency stop (`10.74 ms`), **49 ms/step (~20 actions/sec)** full desktop control loops, and **under 25 ms/step (~40 steps/sec)** local GPU pointer control with `Dexter-1-0.8B` on an RTX 4090.
 
 Bring **any model**: `DeepSeek`, `Gemini 4 Live`, `Ollama`, local CUDA workers, or any OpenAI-compatible endpoint, plus a native `deskdive mcp` stdio server for Claude Code, Codex, Cursor, and OpenCode. Move your mouse or press a key to take control back immediately, press `Escape` twice or click `Stop` to halt in `10.74 ms`, and keep destructive clicks paused behind a local `Confirm` button that MCP calls cannot bypass.
 
