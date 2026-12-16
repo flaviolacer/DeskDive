@@ -166,6 +166,7 @@ extern void dd_history_free(char *);
     for (NSDictionary *row in log[@"rows"]) {
         NSString *stamp = [time stringFromDate:[NSDate dateWithTimeIntervalSince1970:[row[@"at"] doubleValue]]];
         [text appendFormat:@"#%@  %@   %@   %@ / %@   %@ ms\n", row[@"id"], stamp, row[@"stage"], row[@"cli"], row[@"model"], row[@"ms"] ?: @"…"];
+        if ([row[@"attempt"] integerValue] > 1) [text appendFormat:@"Attempt %@   ",row[@"attempt"]];
         if (row[@"proposal"]) [text appendFormat:@"Review of %@   ", row[@"proposal"]];
         [text appendFormat:@"%@   %@\n", row[@"action"] ?: @"No action", row[@"status"]];
         if (row[@"tokens"]) {

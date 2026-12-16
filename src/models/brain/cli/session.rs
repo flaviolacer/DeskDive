@@ -1,5 +1,5 @@
 //! A task owns the planner and drops it on cancellation, error or completion.
-//! No implicit retry after a turn: replay could repeat a desktop operation.
+//! Backoff keeps this session alive and retries only an unfinished inference.
 use super::*;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -89,15 +89,14 @@ impl Planner {
                 {
                     return Err(invalid());
                 }
+                s.id = Some(id.to_owned());
                 if event["reason"]["kind"] == "error" {
-                    return Err(cli_failure(
-                        event["reason"]["error"]["message"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .as_bytes(),
+                    let e = &event["reason"]["error"];
+                    return Err(retry::provider_failure(
+                        e,
+                        e["message"].as_str().unwrap_or_default(),
                     ));
                 }
-                s.id = Some(id.to_owned());
                 parse(cli.kind, event["text"].as_str().ok_or_else(invalid)?)?
             }
             Kind::Claude => {
@@ -114,8 +113,9 @@ impl Planner {
                     }
                     if v["type"] == "result" {
                         if v["is_error"] == true {
-                            return Err(cli_failure(
-                                v["result"].as_str().unwrap_or_default().as_bytes(),
+                            return Err(retry::provider_failure(
+                                &v,
+                                v["result"].as_str().unwrap_or_default(),
                             ));
                         }
                         break parse(cli.kind, &v.to_string())?;
@@ -211,9 +211,9 @@ impl Stream {
                 return Err(invalid());
             }
             if let Some(err) = v.get("error") {
-                diagnostics::provider_error(err);
-                return Err(cli_failure(
-                    err["message"].as_str().unwrap_or_default().as_bytes(),
+                return Err(retry::provider_failure(
+                    err,
+                    err["message"].as_str().unwrap_or_default(),
                 ));
             }
             return v.get("result").cloned().ok_or_else(invalid);
@@ -324,18 +324,9 @@ impl Session {
                 Some("turn/completed") if p["turn"]["id"] == turn => {
                     if p["turn"]["status"] != "completed" {
                         let error = &p["turn"]["error"];
-                        diagnostics::provider_error(error);
-                        if error["codexErrorInfo"] == "usageLimitExceeded" {
-                            return Err(ModelError::Transport("CLI usage limit".into()));
-                        }
-                        if error["codexErrorInfo"]
-                            .as_object()
-                            .is_some_and(|info| info.values().any(|v| v["httpStatusCode"] == 429))
-                        {
-                            return Err(ModelError::Transport("CLI HTTP 429".into()));
-                        }
-                        return Err(cli_failure(
-                            error["message"].as_str().unwrap_or_default().as_bytes(),
+                        return Err(retry::provider_failure(
+                            error,
+                            error["message"].as_str().unwrap_or_default(),
                         ));
                     }
                     return parse(Kind::Codex, &answer.ok_or_else(invalid)?);
@@ -401,6 +392,10 @@ case "$*" in *--no-session-persistence*stream-json*) ;; *) exit 1;; esac
 i=0
 while IFS= read -r line; do
  i=$((i+1))
+ if test "$i" = 1; then
+   echo '{"type":"result","is_error":true,"status":429,"result":"slow down"}'
+   continue
+ fi
  echo '{"type":"system"}'
  printf '{"type":"result","is_error":false,"result":"{\\"tool\\":\\"done\\",\\"arguments\\":\\"{}\\",\\"text\\":\\"%s\\"}"}\n' "$i"
 done"#,
@@ -413,7 +408,9 @@ case "$*" in *--permission-mode*read-only*never*--json*) ;; *) exit 1;; esac
 if test -f "$DSH_HOME/started"; then
  case "$*" in *'--session-id session-test'*) i=2;; *) exit 2;; esac
 else
- touch "$DSH_HOME/started"; i=1
+ touch "$DSH_HOME/started"
+ echo '{"type":"final","sessionId":"session-test","reason":{"kind":"error","error":{"status":429,"message":"slow down"}}}'
+ exit 1
 fi
 printf '{"type":"final","sessionId":"session-test","text":"{\\"tool\\":\\"done\\",\\"arguments\\":\\"{}\\",\\"text\\":\\"%s\\"}"}\n' "$i"
 "#,
@@ -422,13 +419,16 @@ printf '{"type":"final","sessionId":"session-test","text":"{\\"tool\\":\\"done\\
             let cli = mock(kind, dir.path(), script);
             for _ in 0..2 {
                 let mut planner = Planner::new(&cli).unwrap();
-                for i in 1..=2 {
+                let error = planner.decide(&cli, "first", None).await.err().unwrap();
+                assert!(retry::throttled(&error));
+                for i in 2..=3 {
                     let decision =
                         timeout(Duration::from_secs(3), planner.decide(&cli, "step", None))
                             .await
                             .unwrap()
                             .unwrap();
-                    assert_eq!(decision.text, i.to_string());
+                    let expected = if kind == Kind::Dsh { 2 } else { i };
+                    assert_eq!(decision.text, expected.to_string());
                 }
             }
         }
@@ -447,10 +447,14 @@ read -r line
 read -r line
 case "$line" in *'"ephemeral":true'*'"sandbox":"read-only"'*) ;; *) exit 1;; esac
 echo '{"id":2,"result":{"thread":{"id":"test"}}}'
-for i in 3 4; do
+for i in 3 4 5; do
  IFS= read -r line
  case "$line" in *'"threadId":"test"'*) ;; *) exit 2;; esac
  printf '{"id":%s,"result":{"turn":{"id":"t%s"}}}\n' "$i" "$i"
+ if test "$i" = 4; then
+    echo '{"method":"turn/completed","params":{"threadId":"test","turn":{"id":"t4","status":"failed","error":{"codexErrorInfo":{"responseTooManyFailedAttempts":{"httpStatusCode":429}}}}}}'
+    continue
+ fi
  printf '{"method":"item/completed","params":{"threadId":"test","turnId":"t%s","item":{"type":"agentMessage","text":"{\\"tool\\":\\"done\\",\\"text\\":\\"%s\\",\\"arguments\\":\\"{}\\"}"}}}\n' "$i" "$i"
  echo '{"method":"item/completed","params":{"threadId":"test","turnId":"old","item":{"type":"agentMessage","text":"invalid"}}}'
  printf '{"method":"turn/completed","params":{"threadId":"test","turn":{"id":"t%s","status":"completed"}}}\n' "$i"
@@ -464,12 +468,15 @@ done"#,
             turns: 0,
             model: None,
         }));
-        for i in 3..=4 {
+        for i in 3..=5 {
             let result = timeout(Duration::from_secs(3), planner.decide(&cli, "test", None))
                 .await
-                .unwrap()
                 .unwrap();
-            assert_eq!(result.text, i.to_string());
+            if i == 4 {
+                assert!(retry::throttled(&result.err().unwrap()));
+            } else {
+                assert_eq!(result.unwrap().text, i.to_string());
+            }
         }
     }
 }

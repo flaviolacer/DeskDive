@@ -22,6 +22,7 @@ use tokio::{
 
 mod diagnostics;
 mod evidence;
+mod retry;
 mod session;
 use session::Planner;
 
@@ -121,6 +122,7 @@ fn cli_failure(tail: &[u8]) -> ModelError {
         .find(|line| !line.trim().is_empty())
         .unwrap_or_default();
     diagnostics::error(detail);
+    retry::hint_from_message(detail);
     let has = |patterns: &[&str]| patterns.iter().any(|p| detail.contains(p));
     if has(&[
         "401 unauthorized",
@@ -137,7 +139,13 @@ fn cli_failure(tail: &[u8]) -> ModelError {
         "usage_limit_reached",
     ]) {
         "CLI usage limit"
-    } else if has(&["429 too many requests", "http 429", "status 429"]) {
+    } else if has(&[
+        "429 too many requests",
+        "http 429",
+        "status 429",
+        "429:",
+        "error 429",
+    ]) {
         "CLI HTTP 429"
     } else if has(&[
         "rate limit exceeded",
@@ -207,6 +215,26 @@ async fn run(mut cmd: Command, stdin: Vec<u8>) -> Result<String> {
         return result;
     }
     if !status.success() {
+        if let Some(event) = bytes
+            .split(|b| *b == b'\n')
+            .rev()
+            .find(|row| !row.is_empty())
+            .and_then(|row| serde_json::from_slice::<Value>(row).ok())
+        {
+            // DSH returns a session ID even on its first failed turn.
+            if event["type"] == "final"
+                && event["reason"]["kind"] == "error"
+                && event["sessionId"].is_string()
+            {
+                return String::from_utf8(bytes).map_err(|_| invalid());
+            }
+            if event["type"] == "result" && event["is_error"] == true {
+                return Err(retry::provider_failure(
+                    &event,
+                    event["result"].as_str().unwrap_or_default(),
+                ));
+            }
+        }
         return Err(cli_failure(&tail));
     }
     String::from_utf8(bytes).map_err(|_| invalid())
@@ -751,13 +779,16 @@ impl Cli {
         let budget = self.max_steps;
         let mut annotation_revision = None;
         let mut previous_id = None;
-        let mut manual_check: Option<(Decision, Value)> = None;
+        let mut pending_review: Option<(Decision, Value)> = None;
         let mut guide = false;
         let mut rejected = false;
         let mut focus_reply = None;
-        for step in 0..=budget {
+        let mut backoff = retry::Backoff::default();
+        let mut receipts = retry::Receipts::default();
+        let mut step = 0;
+        while step <= budget {
             let mut scene = tools::Scene::default();
-            let observation = if step == 0 {
+            let observation = if step == 0 && previous_id.is_none() {
                 input.next().now_or_never().flatten()
             } else {
                 Some(input.next().await.ok_or_else(invalid)?)
@@ -876,7 +907,7 @@ Task and previous steps: {}"#,
                     remaining = budget - step
                 ))
             };
-            let checking = manual_check.take();
+            let checking = pending_review.take();
             let same_window = checking
                 .as_ref()
                 .is_none_or(|(_, window)| *window == proof.view);
@@ -893,25 +924,30 @@ Task and previous steps: {}"#,
                 } else {
                     initial_prompt()?
                 };
-                delivered = history.len();
-                let proposal = timeout(
-                    Duration::from_secs(60),
-                    diagnostics::trace(
-                        self,
-                        "Planner",
-                        None,
-                        planner.decide(self, &prompt, image.clone()),
-                    ),
-                )
-                .await
-                .map_err(|_| ModelError::DeadlineExceeded)??;
-                if proposal.tool == "wait_for_user" {
-                    // A handoff needs a new observation through the controller. A
-                    // screenshot taken before the planner ran could be stale.
-                    manual_check = Some((proposal, proof.view.clone()));
-                    Decision::inspect()
+                let proposal = backoff
+                    .attempt(
+                        &ctx,
+                        "planner",
+                        diagnostics::trace(
+                            self,
+                            "Planner",
+                            None,
+                            planner.decide(self, &prompt, image.clone()),
+                        ),
+                    )
+                    .await?;
+                if let Some(proposal) = proposal {
+                    delivered = history.len();
+                    if proposal.tool == "wait_for_user" {
+                        // A handoff needs a new observation through the controller. A
+                        // screenshot taken before the planner ran could be stale.
+                        pending_review = Some((proposal, proof.view.clone()));
+                        Decision::inspect()
+                    } else {
+                        proposal
+                    }
                 } else {
-                    proposal
+                    Decision::inspect()
                 }
             };
             if matches!(
@@ -921,16 +957,21 @@ Task and previous steps: {}"#,
                 crate::settings::feedback::working("Checking the evidence before replying…");
                 use evidence::Review;
                 let review = if same_window {
-                    timeout(
-                        Duration::from_secs(60),
-                        proof.verify(self, &decision, &context, image),
-                    )
-                    .await
-                    .map_err(|_| ModelError::DeadlineExceeded)??
+                    backoff
+                        .attempt(
+                            &ctx,
+                            "reviewer",
+                            proof.verify(self, &decision, &context, image),
+                        )
+                        .await?
                 } else {
-                    Review::Reassess
+                    backoff.reset();
+                    Some(Review::Reassess)
                 };
-                if review != Review::Accept {
+                if review.is_none() {
+                    pending_review = Some((decision, proof.view.clone()));
+                    decision = Decision::inspect();
+                } else if let Some(review) = review.filter(|r| *r != Review::Accept) {
                     if rejected || step == budget || scene.observation_id.is_none() {
                         return events.emit(BrainEvent::TaskResult {
                             completed: false,
@@ -1006,7 +1047,15 @@ Task and previous steps: {}"#,
                 history.push(json!({"tool":decision.tool,"message":message,"userAnswer":answer}));
                 previous_id = scene.observation_id;
                 annotation_revision = None;
+                step += 1;
                 continue;
+            }
+            let refreshing = backoff.pending();
+            if refreshing {
+                receipts.protect();
+                if scene.observation_id.is_none() {
+                    continue;
+                }
             }
             let focus = (decision.tool == "focus_app")
                 .then(|| decision.focus_target(&apps))
@@ -1027,9 +1076,10 @@ Task and previous steps: {}"#,
             if scene.observation_id.is_none() {
                 return Err(invalid());
             }
-            if step == budget {
+            if step == budget && !refreshing {
                 break;
             }
+            receipts.check(&update)?;
             if let crate::control::Update::Ready(crate::control::Action::Arrow { from, to }) =
                 &mut update
             {
@@ -1045,7 +1095,7 @@ Task and previous steps: {}"#,
             .then_some(scene.revision);
             let id = uuid::Uuid::new_v4().to_string();
             events
-                .emit(scene.event(&ctx, &mut seq, id.clone(), update))
+                .emit(scene.event(&ctx, &mut seq, id.clone(), update.clone()))
                 .await?;
             let Some(BrainInput::ToolResult { command_id, result }) = input.next().await else {
                 return Err(invalid());
@@ -1091,6 +1141,12 @@ Task and previous steps: {}"#,
                 }
             }
             let result = action_result(result)?;
+            if refreshing {
+                history.push(json!({"tool":"inspect","result":"New observation after throttling. The failed inference executed no action. Keep prior receipts and do not replay actions."}));
+                continue;
+            }
+            receipts.record(update);
+            step += 1;
             if decision.tool != "inspect" {
                 guide = matches!(decision.tool.as_str(), "arrow" | "label" | "circle" | "box")
                     && receipt == "executed";
@@ -1925,5 +1981,101 @@ esac
             events.next().await,
             Some(Ok(BrainEvent::Finished))
         ));
+    }
+    #[tokio::test]
+    async fn throttled_planner_and_reviewer_refresh_without_reapplying_text() {
+        use crate::{
+            control::{Action, Evidence, ResultMsg},
+            models::Verdict,
+        };
+        use futures::channel::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("mock");
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
+set -eu
+body=$(cat)
+case "$body" in
+ *"independent evidence review for completed"*)
+    if ! test -e "$0.review"; then touch "$0.review"; echo 'HTTP 429' >&2; exit 1; fi
+    echo '{"tool":"fulfilled","arguments":"{}","text":""}' ;;
+ *"once-only"*)
+    if ! test -e "$0.plan"; then touch "$0.plan"; echo 'HTTP 429' >&2; exit 1; fi
+    test ! -e "$0.review"
+    echo '{"tool":"completed","arguments":"{}","text":"ok"}' ;;
+ *) echo '{"tool":"text","arguments":"{\"text\":\"once-only\"}","text":""}' ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = Cli {
+            kind: Kind::Codex,
+            binary,
+            bundled: false,
+            model: String::new(),
+            effort: String::new(),
+            max_steps: 1,
+        };
+        let ctx = ctx();
+        let (tx, rx) = mpsc::unbounded();
+        let mut events = transport::output(ctx.clone(), move |events| async move {
+            cli.drive(
+                ctx,
+                rx.boxed(),
+                "type once".into(),
+                vec![],
+                Planner::Once,
+                events,
+            )
+            .await
+        });
+        let mut o = FakeDesktop::new()
+            .observe(CaptureRequest::default())
+            .await
+            .unwrap();
+        o.frame = std::sync::Arc::new(image::RgbaImage::new(40, 22));
+        for i in 1..=4 {
+            o.observation_id = i;
+            tx.unbounded_send(BrainInput::Observation {
+                observation: o.clone(),
+                scene_revision: 1,
+            })
+            .unwrap();
+            let next = events.next().await.unwrap().unwrap();
+            if i == 4 {
+                assert!(matches!(
+                    next,
+                    BrainEvent::TaskResult {
+                        completed: true,
+                        ..
+                    }
+                ));
+                return;
+            }
+            let BrainEvent::Update { envelope, update } = next else {
+                panic!("expected update")
+            };
+            if i == 1 {
+                assert!(matches!(update,Update::Ready(Action::Text(t)) if t=="once-only"))
+            } else {
+                assert!(matches!(
+                    update,
+                    Update::Ready(Action::Inspect { target: None })
+                ))
+            }
+            tx.unbounded_send(BrainInput::ToolResult {
+                command_id: envelope.command_id,
+                result: ResultMsg::Verified(Evidence {
+                    observation_id: i + 1,
+                    verdict: Verdict::Confirmed {
+                        reason: "ok".into(),
+                    },
+                    elapsed: Duration::ZERO,
+                }),
+            })
+            .unwrap();
+        }
     }
 }

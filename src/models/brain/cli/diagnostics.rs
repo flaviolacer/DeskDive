@@ -212,6 +212,7 @@ pub(super) async fn trace(
         let id=log.seq;
         if log.entries.len()>=100 {log.entries.pop_front();}
         let mut data=json!({"id":id,"at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),"stage":stage,"cli":cli.kind.name(),"model":model_name(&cli.model),"status":"running"});
+        data["attempt"]=json!(retry::attempt_number());
         if let Some(name)=proposal{data["proposal"]=json!(action(name))}
         log.entries.push_back(Entry{id,start:Instant::now(),data});
         id
@@ -282,7 +283,7 @@ pub(super) fn exec_result(bytes: &[u8], ok: bool) -> Option<Result<String>> {
                 };
                 provider_error(e);
                 if let Some(msg) = e["message"].as_str() {
-                    failure = Some(cli_failure(msg.as_bytes()))
+                    failure = Some(retry::provider_failure(e, msg))
                 }
             }
             _ => {}
