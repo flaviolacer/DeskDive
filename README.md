@@ -81,20 +81,23 @@ Primary tested on Linux X11; prebuilt macOS and Windows archives ship on every r
 ### macOS display capture
 
 The source build uses ScreenCaptureKit on macOS 14 and later. Older systems
-use Quartz. Build with an up-to-date Xcode Command Line Tools installation
-(macOS 14 SDK or newer). The upstream v0.2.0 downloads predate this change.
+use Quartz. Build with the macOS 14 SDK or newer. The Objective-C bridge
+defaults to a macOS 11.0 deployment target, matching the release workflow.
+If you set `MACOSX_DEPLOYMENT_TARGET`, keep it below 14.0 to retain the
+runtime fallback. The upstream v0.2.0 downloads predate this change.
 
 With two extended displays connected and screen recording permission granted,
-run the live test from the repository root. It checks individual displays and
-the combined desktop in memory without writing screenshots to disk.
+leave a window visible and run the live tests from the repository root. They
+check each display, the combined desktop and incomplete HUD exclusion
+without writing screenshots to disk.
 
 ```sh
-cargo test --locked --lib screen_capture_kit_multiple_displays -- --ignored
+cargo test --locked --lib screen_capture_kit_ -- --ignored --test-threads=1
 ```
 
-If a display disappears during capture, the request fails instead of returning
-a partial desktop with stale coordinates. Request a fresh observation with
-`monitor_id` to capture an individual connected display.
+If a display disappears or ScreenCaptureKit cannot identify every requested
+HUD window, capture fails to avoid stale coordinates or a visible HUD.
+Request a fresh observation with `monitor_id` to capture one display.
 
 ### Command bar settings on macOS
 

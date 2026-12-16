@@ -48,6 +48,10 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - name: Match the macOS deployment target for Rust and Objective-C
+        if: runner.os == 'macOS'
+        run: echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
+
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
