@@ -382,12 +382,23 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             text_only,
             headless,
         } => {
-            if config.routing.brain == "disabled" {
+            #[cfg(target_os = "macos")]
+            let report_missing = !deskdive::settings::is_app();
+            #[cfg(not(target_os = "macos"))]
+            let report_missing = true;
+            if report_missing && config.routing.brain == "disabled" {
                 eprintln!(
                     "No brain selected. Set DEEPSEEK_API_KEY or GEMINI_API_KEY, or choose a profile with --config."
                 );
             }
             let control = session(desktop, models, headless, !text_only).await?;
+            #[cfg(target_os = "macos")]
+            let result = if deskdive::settings::is_app() {
+                interactive::app(&control).await
+            } else {
+                interactive::run(&control, prompt).await
+            };
+            #[cfg(not(target_os = "macos"))]
             let result = interactive::run(&control, prompt).await;
             control.stop().await?;
             result?;
@@ -495,7 +506,18 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
 }
 
 fn main() -> ExitCode {
-    match dispatch(Cli::parse()) {
+    #[cfg(target_os = "macos")]
+    let cli = if std::env::args_os().len() == 1
+        && std::env::current_exe().is_ok_and(|p| p.ends_with("Contents/MacOS/DeskDive"))
+    {
+        deskdive::settings::start_app();
+        Cli::parse_from(["DeskDive", "run", "--text-only"])
+    } else {
+        Cli::parse()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let cli = Cli::parse();
+    match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("DeskDive: {e}");

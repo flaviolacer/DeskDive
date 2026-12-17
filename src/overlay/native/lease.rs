@@ -28,7 +28,7 @@ fn backend(e: io::Error) -> OverlayError {
 
 impl Lease {
     pub(super) fn current() -> ResultOf<Option<Self>> {
-        if !crate::mcp::startup::is_mcp() {
+        if !crate::mcp::startup::is_mcp() && !crate::settings::is_app() {
             return Ok(None);
         }
         let home = std::env::home_dir()
@@ -67,6 +67,7 @@ impl Lease {
             return Ok(());
         }
         self.next = Instant::now() + Duration::from_millis(150);
+        let show = crate::settings::take_show_request();
         if self.owned {
             if !active {
                 if acquire(&self.demand).map_err(backend)? {
@@ -79,11 +80,11 @@ impl Lease {
             }
             return Ok(());
         }
-        if active {
+        if active || show {
             // Wait on the overlay worker only. Never acknowledge an invisible review.
             let busy = || OverlayError::Backend("Another DeskDive session is using the bar".into());
             if !acquire(&self.demand).map_err(backend)? {
-                return Err(busy());
+                return if active { Err(busy()) } else { Ok(()) };
             }
             let start = Instant::now();
             let result = loop {
@@ -96,7 +97,7 @@ impl Lease {
             };
             self.demand.unlock().map_err(backend)?;
             if !result.map_err(backend)? {
-                return Err(busy());
+                return if active { Err(busy()) } else { Ok(()) };
             }
         } else {
             if !acquire(&self.display).map_err(backend)? {

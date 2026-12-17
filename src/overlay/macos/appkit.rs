@@ -92,6 +92,12 @@ impl Application {
             }
             msg!(app, c"setActivationPolicy:", bool, isize => 1); // Accessory
             msg!(app, c"finishLaunching", ());
+            if crate::settings::is_app() {
+                unsafe extern "C" {
+                    fn dd_app_menu();
+                }
+                dd_app_menu();
+            }
             CGDisplayRegisterReconfigurationCallback(display_changed, null());
             Ok(Self(app))
         }

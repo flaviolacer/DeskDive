@@ -254,6 +254,34 @@ pub(crate) fn prepare(text: &mut String, request: &mut CaptureRequest) {
     }
 }
 
+static SHOW: AtomicBool = AtomicBool::new(false);
+static APP: AtomicBool = AtomicBool::new(false);
+static QUIT: tokio::sync::Notify = tokio::sync::Notify::const_new();
+pub fn start_app() {
+    SHOW.store(true, Release);
+    APP.store(true, Release);
+}
+pub(crate) fn take_show_request() -> bool {
+    SHOW.swap(false, AcqRel)
+}
+pub fn is_app() -> bool {
+    APP.load(Acquire)
+}
+pub async fn app_quit() {
+    QUIT.notified().await;
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn dd_menu_action(tag: isize) {
+    match tag {
+        1 => show(),
+        2 => show_history(),
+        3 => QUIT.notify_one(),
+        4 => SHOW.store(true, Release),
+        _ => (),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -119,3 +119,26 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
     }
     Ok(())
 }
+
+// Finder launches with closed stdin. Only the menu or controller ends the app.
+#[cfg(target_os = "macos")]
+pub async fn app(control: &ControlHandle) -> Result<(), Error> {
+    let mut events = control.events().await?;
+    if control.status().await?.state == SessionState::Terminated {
+        return Ok(());
+    }
+    loop {
+        tokio::select! {
+            _ = deskdive::settings::app_quit() => return Ok(()),
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            event = events.recv() => match event {
+                Ok(SessionEvent::State(SessionState::Terminated)) => return Ok(()),
+                Ok(_) => (),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if control.status().await?.state == SessionState::Terminated { return Ok(()); }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}

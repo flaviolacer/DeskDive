@@ -6,6 +6,8 @@ fn main() {
         println!("cargo:rerun-if-changed={focus}");
         let placement = "src/overlay/macos/placement.m";
         println!("cargo:rerun-if-changed={placement}");
+        let menu = "src/overlay/macos/menu.m";
+        println!("cargo:rerun-if-changed={menu}");
         let panel = "src/overlay/macos/settings.m";
         println!("cargo:rerun-if-changed={panel}");
         println!("cargo:rustc-link-lib=framework=Security");
@@ -24,6 +26,7 @@ fn main() {
             .file(focus)
             .file(ocr)
             .file(placement)
+            .file(menu)
             .file(panel)
             .file(file)
             .flag("-fobjc-arc")
